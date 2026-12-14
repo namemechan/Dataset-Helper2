@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import logging
 import logging.handlers
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -49,10 +50,14 @@ class AppLogger:
     def __init__(self, name: str = 'DatasetHelper') -> None:
         self._logger = logging.getLogger(name)
         self._logger.setLevel(logging.DEBUG)
-        self._logger.addFilter(_ModuleFilter())
+        self._logger.propagate = False
+        if not any(isinstance(f, _ModuleFilter) for f in self._logger.filters):
+            self._logger.addFilter(_ModuleFilter())
 
         self._file_handler: Optional[logging.Handler] = None
         self._gui_handler:  Optional[logging.Handler] = None
+        self._level: int = logging.INFO
+        self._stats_lock = threading.Lock()
 
         self.statistics: dict = self._empty_stats()
 
@@ -68,9 +73,17 @@ class AppLogger:
             log_level: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL'
             log_dir:   로그 파일을 저장할 디렉터리 (None 이면 파일 핸들러 생략)
         """
-        # 기존 핸들러 제거 (중복 방지)
+        self._level = getattr(logging, str(log_level).upper(), logging.INFO)
+
+        # 기존 핸들러 제거 + 닫기 (파일 핸들 누수/중복 방지)
         for h in self._logger.handlers[:]:
             self._logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        self._file_handler = None
+        self._gui_handler = None
 
         fmt_file    = '[%(asctime)s] [%(levelname)s] [%(mod)s] %(message)s'
         fmt_console = '[%(asctime)s] [%(levelname)s] [%(mod)s] %(message)s'
@@ -112,6 +125,13 @@ class AppLogger:
         """
         if self._gui_handler is not None:
             self._logger.removeHandler(self._gui_handler)
+            try:
+                self._gui_handler.close()
+            except Exception:
+                pass
+        # 레벨이 지정되지 않은 핸들러는 앱 로그 레벨을 따른다 (DEBUG 로그가 GUI로 새지 않도록).
+        if handler.level == logging.NOTSET:
+            handler.setLevel(self._level)
         self._gui_handler = handler
         self._logger.addHandler(handler)
 
@@ -167,7 +187,8 @@ class AppLogger:
         msg = f'[{error_type}] {error_msg}'
         if file_path:
             msg += f' (파일: {file_path})'
-            self.statistics['failed_files'] += 1
+            with self._stats_lock:
+                self.statistics['failed_files'] += 1
         self.error(msg, module='error_handler')
 
     # ------------------------------------------------------------------
@@ -189,16 +210,18 @@ class AppLogger:
         }
 
     def reset_statistics(self) -> None:
-        self.statistics = self._empty_stats()
-        self.statistics['start_time'] = time.time()
+        with self._stats_lock:
+            self.statistics = self._empty_stats()
+            self.statistics['start_time'] = time.time()
 
     def get_statistics(self) -> dict:
-        if self.statistics['start_time']:
-            self.statistics['end_time'] = time.time()
-            self.statistics['total_processing_time'] = (
-                self.statistics['end_time'] - self.statistics['start_time']
-            )
-        return self.statistics
+        with self._stats_lock:
+            if self.statistics['start_time']:
+                self.statistics['end_time'] = time.time()
+                self.statistics['total_processing_time'] = (
+                    self.statistics['end_time'] - self.statistics['start_time']
+                )
+            return dict(self.statistics)
 
 
 # ---------------------------------------------------------------------------

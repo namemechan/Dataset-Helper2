@@ -12,14 +12,15 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel, QCheckBox,
     QSpinBox, QLineEdit, QPushButton, QProgressBar, QTreeWidget,
     QTreeWidgetItem, QMessageBox, QInputDialog, QRadioButton, QFileDialog,
-    QSplitter, QSizePolicy, QHeaderView, QFrame,
+    QSplitter, QScrollArea, QSizePolicy, QHeaderView, QFrame,
     QButtonGroup,
 )
 
 from core.complexity_tagger import ATTRS, ComplexityTagger, tag_status
 from ui.widgets.folder_selector import FolderSelector
 from ui.widgets.worker_base import SafeWorker
-from ui.constants import PADDING_SMALL, SPACING_SMALL
+from ui.constants import PADDING_SMALL, SPACING_SMALL, get_splitter_sizes, restore_splitter_sizes
+from utils.common import RateLimiter
 from utils.settings import APP_DIR
 
 
@@ -74,6 +75,11 @@ class ComplexityTab(QWidget):
         self._current_image = ''
         self._active_workspace = ''
         self._last_generated_name = ''
+        self._preview_pixmap = QPixmap()
+        self._rate_limiter = RateLimiter(15)
+        self._saved_main_splitter_sizes: list[int] | None = None
+        self._saved_results_splitter_sizes: list[int] | None = None
+        self._saved_details_splitter_sizes: list[int] | None = None
         self._build_ui()
         self.indep_chk.toggled.connect(self.indep_sel.setEnabled)
         self.calibrate_btn.clicked.connect(lambda: self._start('calibrate'))
@@ -84,6 +90,16 @@ class ComplexityTab(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(PADDING_SMALL, PADDING_SMALL, PADDING_SMALL, PADDING_SMALL)
         root.setSpacing(SPACING_SMALL)
+
+        top_scroll = QScrollArea()
+        top_scroll.setWidgetResizable(True)
+        top_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        top_scroll.setMinimumHeight(130)
+        top_widget = QWidget()
+        top_layout = QVBoxLayout(top_widget)
+        top_layout.setContentsMargins(0, 0, PADDING_SMALL, 0)
+        top_layout.setSpacing(SPACING_SMALL)
+        top_scroll.setWidget(top_widget)
 
         path_group = QGroupBox('경로 설정')
         path_layout = QVBoxLayout(path_group)
@@ -109,20 +125,23 @@ class ComplexityTab(QWidget):
         self.name_manual_rb.toggled.connect(self._toggle_name_input)
         self.name_time_rb.toggled.connect(self._toggle_name_input)
         self.create_caption_chk = QCheckBox('캡션 없으면 생성')
+        self.create_caption_chk.setToolTip('.txt 파일이 없는 이미지에도 복잡도 태그로 새 캡션 파일을 만듭니다.')
         self.skip_existing_chk = QCheckBox('이미 완전히 태깅된 캡션 건너뛰기')
-        root.addWidget(path_group)
+        self.skip_existing_chk.setToolTip('5개 시각 속성 태그가 모두 들어있는 캡션은 다시 덮어쓰지 않습니다.')
+        top_layout.addWidget(path_group)
 
         save_group = QGroupBox('기준선 / 태깅 설정')
         save_layout = QVBoxLayout(save_group)
-        control_row = QHBoxLayout()
-        control_row.addWidget(QLabel('기준선 이름'))
-        control_row.addWidget(self.name_manual_rb)
-        control_row.addWidget(self.name_edit)
-        control_row.addWidget(self.name_time_rb)
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.VLine)
-        control_row.addWidget(divider)
-        control_row.addWidget(QLabel('결과 저장'))
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel('기준선 이름'))
+        name_row.addWidget(self.name_manual_rb)
+        name_row.addWidget(self.name_edit)
+        name_row.addWidget(self.name_time_rb)
+        name_row.addStretch()
+        save_layout.addLayout(name_row)
+
+        save_row = QHBoxLayout()
+        save_row.addWidget(QLabel('결과 저장'))
         self.overwrite_rb = QRadioButton('덮어쓰기')
         self.overwrite_rb.setChecked(True)
         self.other_location_rb = QRadioButton('다른 위치에 저장')
@@ -130,51 +149,63 @@ class ComplexityTab(QWidget):
         self.save_mode_group = QButtonGroup(self)
         for button in (self.overwrite_rb, self.other_location_rb, self.numbered_rb):
             self.save_mode_group.addButton(button)
-            control_row.addWidget(button)
-        control_row.addStretch()
-        save_layout.addLayout(control_row)
+            save_row.addWidget(button)
+        save_row.addStretch()
+        save_layout.addLayout(save_row)
         self.save_location = FolderSelector('저장할 상위 폴더 선택 (기준선 이름의 폴더를 생성)')
         self.save_location.setEnabled(False)
         save_layout.addWidget(self.save_location)
         self.other_location_rb.toggled.connect(self.save_location.setEnabled)
 
-        resolution_row = QHBoxLayout()
-        resolution_row.addWidget(QLabel('계산 해상도 설정'))
+        res_mode_row = QHBoxLayout()
+        res_mode_row.addWidget(QLabel('계산 해상도 설정'))
         self.resolution_group = QButtonGroup(self)
         self.resolution_original_rb = QRadioButton('원본 해상도')
+        self.resolution_original_rb.setToolTip('이미지를 리사이즈하지 않고 원본 픽셀 기준으로 계산합니다.')
         self.resolution_percent_rb = QRadioButton('일괄 비율 설정')
+        self.resolution_percent_rb.setToolTip('모든 이미지를 지정한 비율(%)로 축소해 빠르게 분석합니다.')
         self.resolution_cutoff_rb = QRadioButton('해상도 컷오프 설정')
+        self.resolution_cutoff_rb.setToolTip('가로·세로 최대 px를 넘는 큰 이미지만 축소해 속도와 일관성을 높입니다.')
         self.resolution_original_rb.setChecked(True)
         for button in (self.resolution_original_rb, self.resolution_percent_rb,
                        self.resolution_cutoff_rb):
             self.resolution_group.addButton(button)
-            resolution_row.addWidget(button)
+            res_mode_row.addWidget(button)
+        res_mode_row.addStretch()
+        save_layout.addLayout(res_mode_row)
+
+        res_val_row = QHBoxLayout()
+        res_val_row.addWidget(QLabel('비율:'))
         self.resolution_percent_spin = QSpinBox()
         self.resolution_percent_spin.setRange(10, 100)
         self.resolution_percent_spin.setValue(50)
         self.resolution_percent_spin.setSuffix('%')
-        resolution_row.addWidget(self.resolution_percent_spin)
-        resolution_row.addSpacing(8)
-        resolution_row.addWidget(QLabel('가로'))
+        self.resolution_percent_spin.setMaximumWidth(70)
+        res_val_row.addWidget(self.resolution_percent_spin)
+        res_val_row.addSpacing(8)
+        res_val_row.addWidget(QLabel('가로'))
         self.resolution_width_spin = QSpinBox()
         self.resolution_width_spin.setRange(16, 100000)
         self.resolution_width_spin.setValue(2048)
         self.resolution_width_spin.setSuffix(' px')
-        resolution_row.addWidget(self.resolution_width_spin)
-        resolution_row.addWidget(QLabel('세로'))
+        self.resolution_width_spin.setMaximumWidth(95)
+        res_val_row.addWidget(self.resolution_width_spin)
+        res_val_row.addWidget(QLabel('세로'))
         self.resolution_height_spin = QSpinBox()
         self.resolution_height_spin.setRange(16, 100000)
         self.resolution_height_spin.setValue(2048)
         self.resolution_height_spin.setSuffix(' px')
-        resolution_row.addWidget(self.resolution_height_spin)
-        resolution_row.addStretch()
-        save_layout.addLayout(resolution_row)
+        self.resolution_height_spin.setMaximumWidth(95)
+        res_val_row.addWidget(self.resolution_height_spin)
+        res_val_row.addStretch()
+        save_layout.addLayout(res_val_row)
         self.resolution_percent_rb.toggled.connect(self._toggle_resolution_inputs)
         self.resolution_cutoff_rb.toggled.connect(self._toggle_resolution_inputs)
         self._toggle_resolution_inputs()
 
         reuse_row = QHBoxLayout()
         self.reuse_existing_chk = QCheckBox('기존 기준선/계산 캐시 사용')
+        self.reuse_existing_chk.setToolTip('이전에 저장한 calibration.json 또는 image_data.csv를 불러와 재사용합니다.')
         reuse_row.addWidget(self.reuse_existing_chk)
         reuse_row.addWidget(self.skip_existing_chk)
         reuse_row.addWidget(self.create_caption_chk)
@@ -193,7 +224,12 @@ class ComplexityTab(QWidget):
         source_row.addWidget(self.source_file_edit, 1)
         source_row.addWidget(self.source_browse_btn)
         save_layout.addLayout(source_row)
-        root.addWidget(save_group)
+        top_layout.addWidget(save_group)
+
+        bottom = QWidget()
+        bottom_layout = QVBoxLayout(bottom)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(SPACING_SMALL)
 
         actions = QHBoxLayout()
         self.calibrate_btn = QPushButton('이미지 분석 및 기준선 계산')
@@ -205,7 +241,7 @@ class ComplexityTab(QWidget):
         for button in (self.calibrate_btn, self.tag_btn, self.manual_btn, self.remove_btn):
             actions.addWidget(button)
         actions.addStretch()
-        root.addLayout(actions)
+        bottom_layout.addLayout(actions)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.status = QLabel('기준선을 계산한 후 태그를 적용하세요.')
@@ -217,10 +253,12 @@ class ComplexityTab(QWidget):
         status_row = QHBoxLayout()
         status_row.addWidget(self.status, 1)
         status_row.addWidget(self.status_path)
-        root.addWidget(self.progress)
-        root.addLayout(status_row)
+        bottom_layout.addWidget(self.progress)
+        bottom_layout.addLayout(status_row)
 
         results = QSplitter(Qt.Orientation.Horizontal)
+        results.setMinimumHeight(180)
+        self._results_splitter = results
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['폴더 / 이미지', '이미지 수'])
         self.tree.setAlternatingRowColors(True)
@@ -233,11 +271,12 @@ class ComplexityTab(QWidget):
         results.addWidget(self.tree)
 
         details = QSplitter(Qt.Orientation.Vertical)
+        self._details_splitter = details
         preview_box = QGroupBox('미리보기')
         preview_layout = QVBoxLayout(preview_box)
         self.preview = QLabel('선택 항목 미리보기')
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(240, 180)
+        self.preview.setMinimumSize(180, 100)
         self.preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.preview.setFrameShape(QFrame.Shape.StyledPanel)
         self.preview.installEventFilter(self)
@@ -248,25 +287,37 @@ class ComplexityTab(QWidget):
         info_layout = QVBoxLayout(info_box)
         self.info_tree = QTreeWidget()
         self.info_tree.setHeaderLabels(['항목', '값', '등급 / 상태'])
-        self.info_tree.setMinimumHeight(255)
+        self.info_tree.setMinimumHeight(110)
         self.info_tree.setAlternatingRowColors(True)
         self.info_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.info_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.info_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         info_layout.addWidget(self.info_tree)
         details.addWidget(info_box)
-        details.setSizes([35, 65])
+        details.setSizes([140, 200])
         results.addWidget(details)
         results.setStretchFactor(0, 1)
         results.setStretchFactor(1, 2)
-        results.setSizes([360, 760])
-        root.addWidget(results, 1)
+        results.setSizes([320, 620])
+        bottom_layout.addWidget(results, 1)
+
+        self._main_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._main_splitter.addWidget(top_scroll)
+        self._main_splitter.addWidget(bottom)
+        self._main_splitter.setStretchFactor(0, 0)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setSizes([290, 380])
+        root.addWidget(self._main_splitter, 1)
 
     def set_folder(self, folder: str):
         self._folder = folder
 
     def set_num_cores(self, n: int):
         self._num_cores = max(1, int(n))
+
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(3000)
 
     def get_settings(self) -> dict:
         return {'complexity_independent': self.indep_chk.isChecked(),
@@ -285,7 +336,10 @@ class ComplexityTab(QWidget):
                 'complexity_resolution_mode': self._resolution_settings()['mode'],
                 'complexity_resolution_percent': self.resolution_percent_spin.value(),
                 'complexity_resolution_width': self.resolution_width_spin.value(),
-                'complexity_resolution_height': self.resolution_height_spin.value()}
+                'complexity_resolution_height': self.resolution_height_spin.value(),
+                'complexity_main_splitter': get_splitter_sizes(self._main_splitter, self._saved_main_splitter_sizes),
+                'complexity_results_splitter': get_splitter_sizes(self._results_splitter, self._saved_results_splitter_sizes),
+                'complexity_details_splitter': get_splitter_sizes(self._details_splitter, self._saved_details_splitter_sizes)}
 
     def load_settings(self, settings: dict):
         self.indep_chk.setChecked(bool(settings.get('complexity_independent', False)))
@@ -315,6 +369,15 @@ class ComplexityTab(QWidget):
         if settings.get('complexity_name'):
             self.name_edit.setText(str(settings['complexity_name']))
         self._last_generated_name = str(settings.get('complexity_last_generated_name', ''))
+        self._saved_main_splitter_sizes = restore_splitter_sizes(
+            self._main_splitter, settings.get('complexity_main_splitter')
+        )
+        self._saved_results_splitter_sizes = restore_splitter_sizes(
+            self._results_splitter, settings.get('complexity_results_splitter')
+        )
+        self._saved_details_splitter_sizes = restore_splitter_sizes(
+            self._details_splitter, settings.get('complexity_details_splitter')
+        )
 
     def _active_folder(self):
         return self.indep_sel.path() if self.indep_chk.isChecked() else self._folder
@@ -376,6 +439,8 @@ class ComplexityTab(QWidget):
         return name, workspace
 
     def _start(self, mode: str):
+        if self._worker is not None and self._worker.isRunning():
+            return
         folder = self._active_folder()
         if not folder or not os.path.isdir(folder):
             QMessageBox.warning(self, '경고', '올바른 경로를 선택해주세요.')
@@ -418,11 +483,12 @@ class ComplexityTab(QWidget):
 
     @Slot(int, int, str)
     def _on_progress(self, done, total, current):
+        if done < total and done > 1 and not self._rate_limiter.is_allowed():
+            return
         self.progress.setRange(0, max(1, total))
         self.progress.setValue(done)
         self.status.setText(f'{done:,} / {total:,} 처리 중  {current}')
 
-    @Slot(dict)
     def _on_done(self, mode: str, result: dict):
         self._set_busy(False)
         self.progress.setRange(0, 1)
@@ -461,6 +527,8 @@ class ComplexityTab(QWidget):
         QMessageBox.critical(self, '예상치 못한 오류', detail[-1500:])
 
     def _remove(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
         folder = self._active_folder()
         if not folder or not os.path.isdir(folder):
             QMessageBox.warning(self, '경고', '올바른 경로를 선택해주세요.')
@@ -476,14 +544,20 @@ class ComplexityTab(QWidget):
             return
         self._set_busy(True)
         self.progress.setRange(0, 0)
-        self._worker = _AttributeWorker('remove', folder, self.name_edit.text().strip(),
-                                        100, self._num_cores, self.recursive_chk.isChecked())
+        self._worker = _AttributeWorker(
+            mode='remove',
+            root=folder,
+            name='remove',
+            workers=self._num_cores,
+            recursive=self.recursive_chk.isChecked(),
+        )
         self._worker.done.connect(lambda data: self._on_done('remove', data))
         self._worker.error.connect(self._on_error)
         self._worker.start()
 
     def _set_manual_threshold(self):
-        name = self.name_edit.text().strip()
+        name = ((self._last_generated_name or datetime.now().strftime('%Y-%m-%d_%H-%M'))
+                if self.name_time_rb.isChecked() else self.name_edit.text().strip())
         if not name or any(c in name for c in '/\\<>:\"|?*') or name in ('.', '..'):
             QMessageBox.warning(self, '경고', '기준선 이름을 확인해주세요.')
             return
@@ -511,37 +585,48 @@ class ComplexityTab(QWidget):
             QMessageBox.warning(self, '기준선 오류', str(exc))
 
     def _populate_tree(self):
-        self.tree.clear()
-        root_item = QTreeWidgetItem(self.tree, [os.path.basename(self._result_root.rstrip('/\\')) or self._result_root, f'{len(self._rows):,}'])
-        folders = {}
-        grouped = defaultdict(list)
-        for row in self._rows:
-            grouped[row['path'].rsplit('/', 1)[0] if '/' in row['path'] else ''].append(row)
-        folder_paths = {''}
-        for rel in grouped:
-            parts = rel.split('/') if rel else []
-            folder_paths.update('/'.join(parts[:i]) for i in range(1, len(parts) + 1))
-        for rel in sorted(folder_paths, key=lambda p: (p.count('/'), p.casefold())):
-            parent_rel = rel.rpartition('/')[0] if rel else None
-            parent = folders.get(parent_rel, root_item)
-            item = QTreeWidgetItem(parent, [os.path.basename(rel) if rel else '(루트)', ''])
-            folders[rel] = item
-        for rel, item in folders.items():
-            subtree = [r for r in self._rows if not rel or r['path'].startswith(rel + '/') or r['path'].rsplit('/', 1)[0] == rel]
-            item.setText(1, f'{len(subtree):,}')
-            item.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'folder', 'rows': subtree, 'rel': rel})
-        root_item.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'folder', 'rows': self._rows, 'rel': ''})
-        for rel, rows in grouped.items():
-            folder_item = folders.get(rel, root_item)
-            for row in rows:
-                child = QTreeWidgetItem(folder_item, [os.path.basename(row['path']), ''])
-                child.setToolTip(0, row['path'])
-                child.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'image', 'row': row})
-        root_item.setExpanded(True)
-        self.info_tree.clear()
-        self.preview.setText('선택 항목 미리보기')
-        self.preview.setPixmap(QPixmap())
-        self._resize_tree_columns()
+        self.tree.setUpdatesEnabled(False)
+        try:
+            self.tree.clear()
+            root_item = QTreeWidgetItem(self.tree, [os.path.basename(self._result_root.rstrip('/\\')) or self._result_root, f'{len(self._rows):,}'])
+            folders = {}
+            grouped = defaultdict(list)
+            folder_rows = defaultdict(list)
+            for row in self._rows:
+                rel_dir = row['path'].rsplit('/', 1)[0] if '/' in row['path'] else ''
+                grouped[rel_dir].append(row)
+                folder_rows[''].append(row)
+                if rel_dir:
+                    parts = rel_dir.split('/')
+                    for i in range(1, len(parts) + 1):
+                        folder_rows['/'.join(parts[:i])].append(row)
+
+            folder_paths = set(folder_rows.keys()) | {''}
+            for rel in sorted(folder_paths, key=lambda p: (p.count('/'), p.casefold())):
+                parent_rel = rel.rpartition('/')[0] if rel else None
+                parent = folders.get(parent_rel, root_item)
+                item = QTreeWidgetItem(parent, [os.path.basename(rel) if rel else '(루트)', ''])
+                folders[rel] = item
+            for rel, item in folders.items():
+                subtree = folder_rows[rel]
+                item.setText(1, f'{len(subtree):,}')
+                item.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'folder', 'rows': subtree, 'rel': rel})
+            root_item.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'folder', 'rows': self._rows, 'rel': ''})
+            for rel, rows in grouped.items():
+                folder_item = folders.get(rel, root_item)
+                for row in rows:
+                    child = QTreeWidgetItem(folder_item, [os.path.basename(row['path']), ''])
+                    child.setToolTip(0, row['path'])
+                    child.setData(0, Qt.ItemDataRole.UserRole, {'kind': 'image', 'row': row})
+            root_item.setExpanded(True)
+            self.info_tree.clear()
+            self._current_image = ''
+            self._preview_pixmap = QPixmap()
+            self.preview.setText('선택 항목 미리보기')
+            self.preview.setPixmap(QPixmap())
+            self._resize_tree_columns()
+        finally:
+            self.tree.setUpdatesEnabled(True)
 
     def _resize_tree_columns(self):
         available = self.tree.viewport().width()
@@ -574,10 +659,18 @@ class ComplexityTab(QWidget):
             row = data['row']
             image_path = os.path.join(self._result_root, *row['path'].split('/'))
             self._current_image = image_path
+            reader = QImageReader(image_path)
+            reader.setAutoTransform(True)
+            src_sz = reader.size()
+            if src_sz.isValid() and max(src_sz.width(), src_sz.height()) > 2048:
+                reader.setScaledSize(src_sz.scaled(2048, 2048, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            self._preview_pixmap = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
             self._show_preview()
             self._show_image_info(row, image_path)
         else:
             self._current_image = ''
+            self._preview_pixmap = QPixmap()
             self.preview.setPixmap(QPixmap())
             self.preview.setText('folder')
             self._show_folder_info(data.get('rows', []), data.get('rel', ''))
@@ -585,28 +678,20 @@ class ComplexityTab(QWidget):
     def _show_preview(self):
         if not self._current_image:
             return
-        reader = QImageReader(self._current_image)
-        reader.setAutoTransform(True)
-        source_size = reader.size()
-        if source_size.isValid():
-            reader.setScaledSize(source_size.scaled(
-                self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
-            ))
-        pixmap = QPixmap.fromImage(reader.read())
-        if pixmap.isNull():
+        if self._preview_pixmap.isNull():
             self.preview.setText('이미지를 미리 볼 수 없습니다.')
             self.preview.setPixmap(QPixmap())
             return
+        rect = self.preview.contentsRect()
+        target = rect.size() if rect.isValid() and rect.width() > 4 and rect.height() > 4 else self.preview.size()
         self.preview.setText('')
-        self.preview.setPixmap(pixmap.scaled(
-            self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+        self.preview.setPixmap(self._preview_pixmap.scaled(
+            target, Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         ))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._current_image:
-            self._show_preview()
 
     def _add_info(self, label, value, grade=''):
         QTreeWidgetItem(self.info_tree, [str(label), str(value), str(grade)])

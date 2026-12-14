@@ -34,7 +34,8 @@ class LogWidget(QWidget):
     QThread / QRunnable 어디서든 line_appended.emit() 으로 출력할 수 있다.
     """
 
-    line_appended = Signal(str)
+    line_appended  = Signal(str)
+    lines_appended = Signal(list)
     MAX_LINES: int = 5000
 
     def __init__(self, parent: QWidget | None = None,
@@ -84,6 +85,7 @@ class LogWidget(QWidget):
 
     def _connect_signals(self) -> None:
         self.line_appended.connect(self._on_line_appended)
+        self.lines_appended.connect(self._on_lines_appended)
         self.clear_btn.clicked.connect(self.clear)
         self.copy_btn.clicked.connect(self._copy_all)
 
@@ -97,8 +99,8 @@ class LogWidget(QWidget):
         self.line_appended.emit(text)
 
     def append_lines(self, lines: list[str]) -> None:
-        for line in lines:
-            self.line_appended.emit(line)
+        if lines:
+            self.lines_appended.emit(list(lines))
 
     def clear(self) -> None:
         self.log_edit.clear()
@@ -122,6 +124,37 @@ class LogWidget(QWidget):
 
         self.log_edit.setTextCursor(cursor)
         self.log_edit.ensureCursorVisible()
+
+    @Slot(list)
+    def _on_lines_appended(self, lines: list) -> None:
+        if not lines:
+            return
+        if len(lines) > self.MAX_LINES:
+            lines = lines[-self.MAX_LINES:]
+        self.log_edit.setUpdatesEnabled(False)
+        try:
+            cursor = self.log_edit.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.beginEditBlock()
+            has_content = self.log_edit.document().blockCount() > 1 or bool(self.log_edit.toPlainText())
+            fmt_cache: dict[str, QTextCharFormat] = {}
+            for line in lines:
+                color = self._line_color(line)
+                fmt = fmt_cache.get(color)
+                if fmt is None:
+                    fmt = QTextCharFormat()
+                    fmt.setForeground(QColor(color))
+                    fmt_cache[color] = fmt
+                cursor.setCharFormat(fmt)
+                if has_content:
+                    cursor.insertText('\n')
+                cursor.insertText(line)
+                has_content = True
+            cursor.endEditBlock()
+            self.log_edit.setTextCursor(cursor)
+            self.log_edit.ensureCursorVisible()
+        finally:
+            self.log_edit.setUpdatesEnabled(True)
 
     def _copy_all(self) -> None:
         from PySide6.QtWidgets import QApplication

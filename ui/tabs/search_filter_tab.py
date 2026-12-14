@@ -10,8 +10,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore    import Qt, Signal, Slot
-from PySide6.QtGui     import QPixmap
+from PySide6.QtCore    import QEvent, Qt, Signal, Slot
+from PySide6.QtGui     import QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QGroupBox, QLabel, QLineEdit, QCheckBox, QRadioButton,
@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
     QDialog, QTextEdit,
 )
 
+from utils.common import RateLimiter
+from utils.logger import logger
 from core.search_filter import FileEntry, search_files, process_entries, get_orphan_warning
 from ui.widgets.folder_selector   import FolderSelector
 from ui.widgets.worker_base       import SafeWorker
@@ -28,6 +30,7 @@ from ui.widgets.image_viewer      import ImageViewerDialog
 from ui.widgets.numeric_tree_item import NumericTreeItem, SORT_KEY_ROLE
 from ui.constants import (
     PADDING_DEFAULT, PADDING_SMALL, SPACING_DEFAULT, SPACING_SMALL,
+    get_splitter_sizes, restore_splitter_sizes,
 )
 
 
@@ -71,8 +74,8 @@ class _ResultLogDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 class _SearchWorker(SafeWorker):
-    progress = Signal(int, int)
-    finished = Signal(list)
+    progress     = Signal(int, int)
+    result_ready = Signal(list)
 
     def __init__(self, folder: str, recursive: bool,
                  conditions: list, num_cores: int) -> None:
@@ -87,13 +90,38 @@ class _SearchWorker(SafeWorker):
         self._stop.set()
 
     def work(self) -> None:
+        limiter = RateLimiter(15)
+
+        def _on_progress(done: int, total: int) -> None:
+            if done >= total or limiter.is_allowed():
+                self.progress.emit(done, total)
+
         results = search_files(
             self._folder, self._recursive, self._conditions,
             num_cores=self._num_cores,
-            progress_callback=lambda d, t: self.progress.emit(d, t),
+            progress_callback=_on_progress,
             stop_event=self._stop,
         )
-        self.finished.emit(results)
+        self.result_ready.emit(results)
+
+
+class _ActionWorker(SafeWorker):
+    result_ready = Signal(str, int, int, list)
+
+    def __init__(self, entries: list[FileEntry], action: str,
+                 target: str, dest: str, action_label: str) -> None:
+        super().__init__()
+        self._entries      = entries
+        self._action       = action
+        self._target       = target
+        self._dest         = dest
+        self._action_label = action_label
+
+    def work(self) -> None:
+        success, fail, logs = process_entries(
+            self._entries, self._action, self._target, self._dest
+        )
+        self.result_ready.emit(self._action_label, success, fail, logs)
 
 
 # ---------------------------------------------------------------------------
@@ -136,9 +164,11 @@ class SearchFilterTab(QWidget):
         self._num_cores: int = 1
         self._results:   list[FileEntry] = []
         self._worker: _SearchWorker | None = None
+        self._action_worker: _ActionWorker | None = None
         self._selected_entry: Optional[FileEntry] = None
         self._sort_col = 1
         self._sort_asc = True
+        self._saved_splitter_sizes: list[int] | None = None
         self._build_ui()
         self._connect_signals()
 
@@ -153,6 +183,7 @@ class SearchFilterTab(QWidget):
         root.setSpacing(0)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter = splitter
 
         # ── 왼쪽: 설정 패널 (스크롤) ─────────────────────────
         left_scroll = QScrollArea()
@@ -322,9 +353,6 @@ class SearchFilterTab(QWidget):
         right_layout.addWidget(self.tree, stretch=1)
 
         # 미리보기
-        preview_splitter = QSplitter(Qt.Orientation.Vertical)
-        preview_splitter.setMaximumHeight(200)
-
         self.preview_lbl = QLabel('파일을 선택하면 미리보기가 표시됩니다.')
         self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_lbl.setFrameShape(QFrame.Shape.StyledPanel)
@@ -364,7 +392,7 @@ class SearchFilterTab(QWidget):
         self.move_btn.clicked.connect(lambda: self._on_action('move'))
         self.copy_btn.clicked.connect(lambda: self._on_action('copy'))
         # 인라인 미리보기 클릭 -> 독립 이미지 뷰어 창 (원본 사양)
-        self.preview_lbl.mousePressEvent = self._on_preview_clicked  # type: ignore[method-assign]
+        self.preview_lbl.installEventFilter(self)
 
     # ------------------------------------------------------------------
     # 공개 API
@@ -375,6 +403,21 @@ class SearchFilterTab(QWidget):
 
     def set_num_cores(self, n: int) -> None:
         self._num_cores = n
+
+    def stop_workers(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.stop()
+            self._worker.wait()
+        if self._action_worker and self._action_worker.isRunning():
+            self._action_worker.wait()
+
+    def eventFilter(self, obj, event) -> bool:
+        if (obj is self.preview_lbl
+                and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._on_preview_clicked()
+            return True
+        return super().eventFilter(obj, event)
 
     def get_settings(self) -> dict:
         return {
@@ -394,6 +437,7 @@ class SearchFilterTab(QWidget):
             'sf_tag_mode':         self._mode_str(self._tag_rbs),
             'sf_tag_query':        self.tag_edit.text(),
             'sf_target_type':      self._target_type(),
+            'sf_splitter_sizes':   get_splitter_sizes(self._splitter, self._saved_splitter_sizes),
         }
 
     def load_settings(self, s: dict) -> None:
@@ -416,6 +460,9 @@ class SearchFilterTab(QWidget):
         self.tgt_both_rb.setChecked(tgt == 'both')
         self.tgt_image_rb.setChecked(tgt == 'image')
         self.tgt_txt_rb.setChecked(tgt == 'txt')
+        self._saved_splitter_sizes = restore_splitter_sizes(
+            self._splitter, s.get('sf_splitter_sizes')
+        )
 
     # ------------------------------------------------------------------
     # 내부 헬퍼
@@ -471,9 +518,12 @@ class SearchFilterTab(QWidget):
             return self.indep_sel.path()
         return self._folder
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, allow_stop: bool = True) -> None:
         self.search_btn.setEnabled(not busy)
-        self.stop_btn.setEnabled(busy)
+        self.del_btn.setEnabled(not busy)
+        self.move_btn.setEnabled(not busy)
+        self.copy_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy and allow_stop)
 
     def _checked_entries(self) -> list[FileEntry]:
         entries = []
@@ -491,45 +541,68 @@ class SearchFilterTab(QWidget):
         self.sel_count_lbl.setText(f'선택: {n}건')
 
     def _populate_tree(self, results: list[FileEntry]) -> None:
+        self.tree.setUpdatesEnabled(False)
         self.tree.setSortingEnabled(False)
         self.tree.blockSignals(True)
-        self.tree.clear()
-        for i, entry in enumerate(results):
-            res = entry.resolution
-            res_str = f'{res[0]}x{res[1]}' if res else '-'
-            tags_preview = entry.tag_content[:80]
-            item = NumericTreeItem([
-                '',
-                entry.stem,
-                entry.image_ext,
-                entry.folder,
-                str(entry.file_size_kb),
-                res_str,
-                tags_preview,
-            ])
-            item.setCheckState(0, Qt.CheckState.Unchecked)
-            item.setData(0, Qt.ItemDataRole.UserRole, i)
-            # 용량(KB) — 숫자 그대로 정렬 키로 사용
-            item.setData(4, SORT_KEY_ROLE, float(entry.file_size_kb))
-            # 해상도 — 원본 사양과 동일하게 가로*세로 면적 기준으로 정렬
-            item.setData(5, SORT_KEY_ROLE, float(res[0] * res[1]) if res else 0.0)
-            self.tree.addTopLevelItem(item)
-        self.tree.blockSignals(False)
-        self.tree.setSortingEnabled(True)
+        try:
+            self.tree.clear()
+            for i, entry in enumerate(results):
+                res = entry.resolution
+                res_str = f'{res[0]}x{res[1]}' if res else '-'
+                tags_preview = entry.tag_content[:80]
+                item = NumericTreeItem([
+                    '',
+                    entry.stem,
+                    entry.image_ext,
+                    entry.folder,
+                    str(entry.file_size_kb),
+                    res_str,
+                    tags_preview,
+                ])
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+                item.setData(0, Qt.ItemDataRole.UserRole, i)
+                # 용량(KB) — 숫자 그대로 정렬 키로 사용
+                item.setData(4, SORT_KEY_ROLE, float(entry.file_size_kb))
+                # 해상도 — 원본 사양과 동일하게 가로*세로 면적 기준으로 정렬
+                item.setData(5, SORT_KEY_ROLE, float(res[0] * res[1]) if res else 0.0)
+                self.tree.addTopLevelItem(item)
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setSortingEnabled(True)
+            self.tree.setUpdatesEnabled(True)
+        self._update_sel_count()
 
     # ------------------------------------------------------------------
     # 슬롯
     # ------------------------------------------------------------------
 
+    def _is_busy(self) -> bool:
+        return bool(
+            (self._worker and self._worker.isRunning())
+            or (self._action_worker and self._action_worker.isRunning())
+        )
+
+    def _clear_preview(self) -> None:
+        self._selected_entry = None
+        self.preview_lbl.setPixmap(QPixmap())
+        self.preview_lbl.setText('파일을 선택하면 미리보기가 표시됩니다.')
+        self.preview_lbl.setCursor(Qt.CursorShape.ArrowCursor)
+        self.preview_lbl.setToolTip('')
+        self.tag_preview.setText('')
+
     def _on_search(self) -> None:
+        if self._is_busy():
+            return
         folder = self._active_folder()
         if not folder:
             QMessageBox.warning(self, '경고', '먼저 작업 폴더를 선택하세요.')
             return
         conditions = self._build_conditions()
-        self._set_busy(True)
+        self._set_busy(True, allow_stop=True)
         self.progress_lbl.setText('검색 중...')
         self._results = []
+        self._clear_preview()
+        self.sel_count_lbl.setText('선택: 0건')
         self.tree.clear()
 
         self._worker = _SearchWorker(
@@ -539,7 +612,7 @@ class SearchFilterTab(QWidget):
         self._worker.progress.connect(
             lambda d, t: self.progress_lbl.setText(f'{d}/{t}')
         )
-        self._worker.finished.connect(self._on_search_done)
+        self._worker.result_ready.connect(self._on_search_done)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 
@@ -556,6 +629,7 @@ class SearchFilterTab(QWidget):
         """검색 워커에서 예상치 못한 예외가 발생했을 때의 안전망."""
         self._set_busy(False)
         self.progress_lbl.setText('오류 발생')
+        logger.error(f'검색 워커 오류:\n{traceback_text}')
         QMessageBox.critical(
             self, '예상치 못한 오류',
             f'검색 중 오류가 발생했습니다.\n\n{traceback_text[-1500:]}',
@@ -568,44 +642,59 @@ class SearchFilterTab(QWidget):
     def _on_tree_select(self) -> None:
         items = self.tree.selectedItems()
         if not items:
+            self._clear_preview()
             return
         idx = items[0].data(0, Qt.ItemDataRole.UserRole)
         if idx is None or idx >= len(self._results):
+            self._clear_preview()
             return
         entry = self._results[idx]
         self._selected_entry = entry
 
-        # 이미지 미리보기
+        # 이미지 미리보기 (대형 이미지 디코드 부하 완화 + EXIF 자동 회전)
         if entry.has_image():
-            px = QPixmap(str(entry.image_path))
-            if not px.isNull():
-                w = max(self.preview_lbl.width() - 10, 10)
-                h = max(self.preview_lbl.height()- 10, 10)
-                self.preview_lbl.setPixmap(
-                    px.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio,
-                              Qt.TransformationMode.SmoothTransformation)
+            w = max(self.preview_lbl.width() - 10, 10)
+            h = max(self.preview_lbl.height() - 10, 10)
+            reader = QImageReader(str(entry.image_path))
+            reader.setAutoTransform(True)
+            orig = reader.size()
+            if orig.isValid() and orig.width() > 0 and orig.height() > 0:
+                reader.setScaledSize(
+                    orig.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio)
                 )
+            img = reader.read()
+            px = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+            if not px.isNull():
+                if px.width() > w or px.height() > h:
+                    px = px.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+                self.preview_lbl.setPixmap(px)
                 self.preview_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
                 self.preview_lbl.setToolTip('클릭하면 뷰어 창이 열립니다')
             else:
-                self.preview_lbl.setText('미리보기 불가')
                 self.preview_lbl.setPixmap(QPixmap())
+                self.preview_lbl.setText('미리보기 불가')
                 self.preview_lbl.setCursor(Qt.CursorShape.ArrowCursor)
+                self.preview_lbl.setToolTip('')
         else:
-            self.preview_lbl.setText('이미지 없음')
             self.preview_lbl.setPixmap(QPixmap())
+            self.preview_lbl.setText('이미지 없음')
             self.preview_lbl.setCursor(Qt.CursorShape.ArrowCursor)
+            self.preview_lbl.setToolTip('')
 
         # 태그 미리보기
         self.tag_preview.setText(entry.tag_content[:200] or '(태그 없음)')
 
-    def _on_preview_clicked(self, event) -> None:
+    def _on_preview_clicked(self) -> None:
         """인라인 미리보기 클릭 시 독립 뷰어 창을 연다 (원본 사양)."""
         if self._selected_entry is None or not self._selected_entry.has_image():
             return
         try:
             dlg = ImageViewerDialog.from_path(self._selected_entry.image_path, self)
-            dlg.exec()
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()
         except Exception as e:
             QMessageBox.critical(self, '오류', f'이미지 뷰어를 열 수 없습니다.\n{e}')
 
@@ -636,6 +725,8 @@ class SearchFilterTab(QWidget):
         self._update_sel_count()
 
     def _on_action(self, action: str) -> None:
+        if self._is_busy():
+            return
         entries = self._checked_entries()
         if not entries:
             QMessageBox.warning(self, '경고', '처리할 항목을 선택하세요.')
@@ -662,8 +753,31 @@ class SearchFilterTab(QWidget):
             ) != QMessageBox.StandardButton.Yes:
                 return
 
-        success, fail, logs = process_entries(entries, action, target, dest)
         action_label = {'delete': '삭제', 'move': '이동', 'copy': '복사'}[action]
+        self._set_busy(True, allow_stop=False)
+        self.progress_lbl.setText(f'{action_label} 중...')
+        self._action_worker = _ActionWorker(entries, action, target, dest, action_label)
+        self._action_worker.result_ready.connect(self._on_action_done)
+        self._action_worker.error.connect(self._on_action_error)
+        self._action_worker.start()
+
+    @Slot(str, int, int, list)
+    def _on_action_done(self, action_label: str, success: int, fail: int, logs: list) -> None:
+        self._set_busy(False)
+        self.progress_lbl.setText('')
         dlg = _ResultLogDialog(action_label, success, fail, logs, self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self._on_search()   # 검색 결과 갱신
+
+    @Slot(str)
+    def _on_action_error(self, traceback_text: str) -> None:
+        self._set_busy(False)
+        self.progress_lbl.setText('오류 발생')
+        logger.error(f'검색/분류 작업 워커 오류:\n{traceback_text}')
+        QMessageBox.critical(
+            self, '예상치 못한 오류',
+            f'작업 중 오류가 발생했습니다.\n\n{traceback_text[-1500:]}',
+        )

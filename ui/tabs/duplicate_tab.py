@@ -10,8 +10,8 @@ import os
 import shutil
 import time
 
-from PySide6.QtCore    import Qt, Signal, Slot, QSize
-from PySide6.QtGui     import QPixmap
+from PySide6.QtCore    import Qt, Signal, Slot, QSize, QEvent
+from PySide6.QtGui     import QPixmap, QImageReader
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLabel, QCheckBox, QRadioButton, QSlider, QSpinBox,
@@ -25,6 +25,7 @@ from ui.widgets.worker_base     import SafeWorker
 from ui.constants import (
     PADDING_DEFAULT, PADDING_SMALL, SPACING_DEFAULT, SPACING_SMALL,
     current_colors, register_theme_listener, unregister_theme_listener,
+    get_splitter_sizes, restore_splitter_sizes,
 )
 
 
@@ -33,8 +34,8 @@ from ui.constants import (
 # ---------------------------------------------------------------------------
 
 class _SearchWorker(SafeWorker):
-    progress = Signal(int, int, str)
-    finished = Signal(dict)
+    progress     = Signal(int, int, str)
+    result_ready = Signal(dict)
 
     def __init__(self, folder: str, kwargs: dict) -> None:
         super().__init__()
@@ -54,7 +55,7 @@ class _SearchWorker(SafeWorker):
             progress_callback=on_progress,
             **self._kwargs,
         )
-        self.finished.emit(results)
+        self.result_ready.emit(results)
 
 
 # ---------------------------------------------------------------------------
@@ -70,9 +71,12 @@ class DuplicateTab(QWidget):
         self._num_cores: int  = 1
         self._worker: _SearchWorker | None = None
         self._selected_path: str = ''
+        self._preview_pixmap: QPixmap = QPixmap()
         self._start_time: float  = 0.0
+        self._saved_splitter_sizes: list[int] | None = None
         self._build_ui()
         self._connect_signals()
+        self._set_action_buttons_enabled(False)
 
         # match_res_hint_lbl은 인라인 setStyleSheet()으로 색을 직접 칠하므로
         # 전역 QSS만으로는 테마 전환이 반영되지 않는다. 자동 갱신을 등록한다.
@@ -100,6 +104,7 @@ class DuplicateTab(QWidget):
         root.setSpacing(SPACING_SMALL)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter = splitter
 
         # ── 왼쪽: 설정 패널 ───────────────────────────────────
         left = QWidget()
@@ -123,11 +128,13 @@ class DuplicateTab(QWidget):
         opt_layout = QVBoxLayout(grp_opt)
 
         self.md5_chk = QCheckBox('완전 중복 (MD5 해시)')
+        self.md5_chk.setToolTip('바이트 단위로 완전히 동일한 이미지 파일을 찾습니다.')
         self.md5_chk.setChecked(True)
         opt_layout.addWidget(self.md5_chk)
 
         # 태그
         self.tag_chk  = QCheckBox('태그 내용 기반 검색 (.txt)')
+        self.tag_chk.setToolTip('동반 .txt 캡션 파일의 태그 집합 유사도(Jaccard)로 비교합니다.')
         opt_layout.addWidget(self.tag_chk)
         tag_inner = QWidget()
         tag_inner_lay = QVBoxLayout(tag_inner)
@@ -147,6 +154,7 @@ class DuplicateTab(QWidget):
 
         # dHash
         self.dhash_chk = QCheckBox('유사 이미지 (dHash)')
+        self.dhash_chk.setToolTip('픽셀 밝기 구배 지문(dHash)으로 리사이즈·재인코딩된 유사 이미지를 찾습니다.')
         opt_layout.addWidget(self.dhash_chk)
 
         dhash_inner = QWidget()
@@ -155,6 +163,7 @@ class DuplicateTab(QWidget):
 
         single_lbl         = QLabel('유사도 허용 오차 (0-20):')
         self.sim_slider    = QSlider(Qt.Orientation.Horizontal)
+        self.sim_slider.setToolTip('값이 작을수록 거의 동일한 이미지, 클수록 구도·디테일이 달라도 유사 이미지로 묶습니다.')
         self.sim_slider.setRange(0, 20)
         self.sim_slider.setValue(5)
         self.sim_val_lbl   = QLabel('5')
@@ -167,6 +176,7 @@ class DuplicateTab(QWidget):
         dhash_inner_lay.addWidget(sep)
 
         self.range_chk   = QCheckBox('유사도 그룹 검색 (범위)')
+        self.range_chk.setToolTip('시작~종료 허용 오차별 유사 그룹을 단계별로 나누어 표시합니다.')
         range_row        = QHBoxLayout()
         self.range_start = QSpinBox(); self.range_start.setRange(0, 20); self.range_start.setValue(0)
         self.range_end   = QSpinBox(); self.range_end.setRange(0, 20);   self.range_end.setValue(3)
@@ -182,6 +192,7 @@ class DuplicateTab(QWidget):
         sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
         opt_layout.addWidget(sep2)
         self.match_res_chk = QCheckBox('종횡비가 같은 것끼리만 비교')
+        self.match_res_chk.setToolTip('가로:세로 비율이 크게 다른 이미지를 유사 후보에서 제외해 오탐을 줄입니다.')
         self.match_res_chk.setChecked(True)
         self.match_res_hint_lbl = QLabel('(크기가 달라도 비율이 같으면 비교)')
         self.match_res_hint_lbl.setStyleSheet(f"color: {current_colors()['text_secondary']}; font-size: 8pt;")
@@ -279,7 +290,7 @@ class DuplicateTab(QWidget):
         self.del_btn.clicked.connect(self._on_delete)
         self.move_btn.clicked.connect(self._on_move)
         self.open_btn.clicked.connect(self._on_open_folder)
-        self.preview_lbl.resizeEvent = self._on_preview_resize  # type: ignore[method-assign]
+        self.preview_lbl.installEventFilter(self)
 
     # ------------------------------------------------------------------
     # 공개 API
@@ -291,15 +302,24 @@ class DuplicateTab(QWidget):
     def set_num_cores(self, n: int) -> None:
         self._num_cores = n
 
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.stop()
+            self._worker.wait(3000)
+
     def get_settings(self) -> dict:
         return {
             'dup_use_independent':  self.indep_chk.isChecked(),
             'dup_independent_path': self.indep_sel.path(),
+            'dup_splitter_sizes':   get_splitter_sizes(self._splitter, self._saved_splitter_sizes),
         }
 
     def load_settings(self, s: dict) -> None:
         if 'dup_use_independent'  in s: self.indep_chk.setChecked(bool(s['dup_use_independent']))
         if 'dup_independent_path' in s: self.indep_sel.set_path(str(s['dup_independent_path']))
+        self._saved_splitter_sizes = restore_splitter_sizes(
+            self._splitter, s.get('dup_splitter_sizes')
+        )
 
     # ------------------------------------------------------------------
     # 내부 헬퍼
@@ -314,31 +334,61 @@ class DuplicateTab(QWidget):
         self.search_btn.setEnabled(not busy)
         self.stop_btn.setEnabled(busy)
 
+    def _set_action_buttons_enabled(self, enabled: bool) -> None:
+        self.del_btn.setEnabled(enabled)
+        self.move_btn.setEnabled(enabled)
+        self.open_btn.setEnabled(enabled)
+
+    def _render_cached_preview(self) -> None:
+        if self._preview_pixmap.isNull():
+            return
+        w = max(self.preview_lbl.width()  - 10, 10)
+        h = max(self.preview_lbl.height() - 10, 10)
+        self.preview_lbl.setPixmap(
+            self._preview_pixmap.scaled(
+                w, h, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def _clear_selection(self, msg: str = '이미지를 선택하세요') -> None:
+        self._selected_path = ''
+        self._preview_pixmap = QPixmap()
+        self.preview_lbl.setPixmap(QPixmap())
+        self.preview_lbl.setText(msg)
+        self.info_lbl.setText('')
+        self._set_action_buttons_enabled(False)
+
     def _show_preview(self, path: str) -> None:
         self._selected_path = path
         try:
-            px = QPixmap(path)
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            img = reader.read()
+            px = QPixmap.fromImage(img) if not img.isNull() else QPixmap(path)
             if px.isNull():
                 raise ValueError('이미지 로드 실패')
-            w = max(self.preview_lbl.width()  - 10, 10)
-            h = max(self.preview_lbl.height() - 10, 10)
-            self.preview_lbl.setPixmap(
-                px.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio,
-                          Qt.TransformationMode.SmoothTransformation)
-            )
+            self._preview_pixmap = px
+            self.preview_lbl.setText('')
+            self._render_cached_preview()
             stat = os.stat(path)
             self.info_lbl.setText(
                 f'파일명: {os.path.basename(path)}\n'
                 f'경로:   {os.path.dirname(path)}\n'
                 f'크기:   {stat.st_size / 1024:.1f} KB'
             )
+            self._set_action_buttons_enabled(True)
         except Exception as e:
+            self._preview_pixmap = QPixmap()
             self.preview_lbl.setText(f'이미지를 불러올 수 없습니다.\n{e}')
             self.preview_lbl.setPixmap(QPixmap())
+            self._set_action_buttons_enabled(False)
 
-    def _on_preview_resize(self, event) -> None:
-        if self._selected_path:
-            self._show_preview(self._selected_path)
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.preview_lbl and event.type() == QEvent.Type.Resize:
+            if not self._preview_pixmap.isNull():
+                self._render_cached_preview()
+        return super().eventFilter(watched, event)
 
     def _insert_groups(self, parent_item: QTreeWidgetItem | None, groups: dict) -> None:
         for group_id, data in groups.items():
@@ -371,6 +421,8 @@ class DuplicateTab(QWidget):
     # ------------------------------------------------------------------
 
     def _on_search(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         folder = self._active_folder()
         if not folder or not os.path.exists(folder):
             QMessageBox.warning(self, '경고', '올바른 폴더를 선택하세요.')
@@ -391,10 +443,7 @@ class DuplicateTab(QWidget):
             range_threshold = (s, e)
 
         self.tree.clear()
-        self._selected_path = ''
-        self.preview_lbl.setText('이미지를 선택하세요')
-        self.preview_lbl.setPixmap(QPixmap())
-        self.info_lbl.setText('')
+        self._clear_selection('이미지를 선택하세요')
         self._start_time = time.time()
         self._set_busy(True)
         self.progress_bar.setValue(0)
@@ -412,7 +461,7 @@ class DuplicateTab(QWidget):
         )
         self._worker = _SearchWorker(folder, kwargs)
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
+        self._worker.result_ready.connect(self._on_finished)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 
@@ -439,28 +488,32 @@ class DuplicateTab(QWidget):
         self._set_busy(False)
         elapsed = time.time() - self._start_time
 
-        if isinstance(results, dict) and results.get('mode') == 'range':
-            md5_groups   = results.get('md5', {})
-            dhash_groups = results.get('dhash', {})
-            total = len(md5_groups) + sum(len(g) for g in dhash_groups.values())
-            self.status_lbl.setText(f'완료: {total}개 그룹 발견 ({elapsed:.1f}초)')
+        self.tree.setUpdatesEnabled(False)
+        try:
+            if isinstance(results, dict) and results.get('mode') == 'range':
+                md5_groups   = results.get('md5', {})
+                dhash_groups = results.get('dhash', {})
+                total = len(md5_groups) + sum(len(g) for g in dhash_groups.values())
+                self.status_lbl.setText(f'완료: {total}개 그룹 발견 ({elapsed:.1f}초)')
 
-            if md5_groups:
-                root_node = QTreeWidgetItem([f'완전 중복 (MD5) — {len(md5_groups)}그룹'])
-                self.tree.addTopLevelItem(root_node)
-                root_node.setExpanded(True)
-                self._insert_groups(root_node, md5_groups)
+                if md5_groups:
+                    root_node = QTreeWidgetItem([f'완전 중복 (MD5) — {len(md5_groups)}그룹'])
+                    self.tree.addTopLevelItem(root_node)
+                    root_node.setExpanded(True)
+                    self._insert_groups(root_node, md5_groups)
 
-            for th in sorted(dhash_groups.keys()):
-                groups = dhash_groups[th]
-                if not groups:
-                    continue
-                th_node = QTreeWidgetItem([f'유사도_{th} — {len(groups)}그룹'])
-                self.tree.addTopLevelItem(th_node)
-                self._insert_groups(th_node, groups)
-        else:
-            self.status_lbl.setText(f'완료: {len(results)}개 그룹 발견 ({elapsed:.1f}초)')
-            self._insert_groups(None, results)
+                for th in sorted(dhash_groups.keys()):
+                    groups = dhash_groups[th]
+                    if not groups:
+                        continue
+                    th_node = QTreeWidgetItem([f'유사도_{th} — {len(groups)}그룹'])
+                    self.tree.addTopLevelItem(th_node)
+                    self._insert_groups(th_node, groups)
+            else:
+                self.status_lbl.setText(f'완료: {len(results)}개 그룹 발견 ({elapsed:.1f}초)')
+                self._insert_groups(None, results)
+        finally:
+            self.tree.setUpdatesEnabled(True)
 
     def _on_stop(self) -> None:
         if self._worker:
@@ -470,10 +523,16 @@ class DuplicateTab(QWidget):
     def _on_tree_select(self) -> None:
         items = self.tree.selectedItems()
         if not items:
+            self._clear_selection('이미지를 선택하세요')
             return
         path = items[0].text(3)
-        if path and os.path.exists(path):
-            self._show_preview(path)
+        if not path:
+            self._clear_selection('이미지를 선택하세요')
+            return
+        if not os.path.exists(path):
+            self._clear_selection('파일이 존재하지 않습니다')
+            return
+        self._show_preview(path)
 
     def _on_delete(self) -> None:
         if not self._selected_path:
@@ -493,12 +552,9 @@ class DuplicateTab(QWidget):
             if has_txt:
                 os.remove(txt_path)
             sel = self.tree.selectedItems()
-            if sel:
+            if sel and sel[0].text(3) == path:
                 (sel[0].parent() or self.tree.invisibleRootItem()).removeChild(sel[0])
-            self._selected_path = ''
-            self.preview_lbl.setText('삭제됨')
-            self.preview_lbl.setPixmap(QPixmap())
-            self.info_lbl.setText('')
+            self._clear_selection('삭제됨')
             QMessageBox.information(self, '완료', '삭제되었습니다.')
         except Exception as e:
             QMessageBox.critical(self, '오류', f'삭제 실패: {e}')
@@ -511,16 +567,27 @@ class DuplicateTab(QWidget):
             return
         path     = self._selected_path
         txt_path = os.path.splitext(path)[0] + '.txt'
+        move_txt = self.pair_txt_chk.isChecked() and os.path.exists(txt_path)
+
+        stem, ext = os.path.splitext(os.path.basename(path))
+        cand_stem = stem
+        counter = 1
+        while True:
+            dst_img = os.path.join(dest, f"{cand_stem}{ext}")
+            dst_txt = os.path.join(dest, f"{cand_stem}.txt")
+            if not os.path.exists(dst_img) and (not move_txt or not os.path.exists(dst_txt)):
+                break
+            cand_stem = f"{stem}_{counter}"
+            counter += 1
+
         try:
-            shutil.move(path, os.path.join(dest, os.path.basename(path)))
-            if self.pair_txt_chk.isChecked() and os.path.exists(txt_path):
-                shutil.move(txt_path, os.path.join(dest, os.path.basename(txt_path)))
+            shutil.move(path, dst_img)
+            if move_txt:
+                shutil.move(txt_path, dst_txt)
             sel = self.tree.selectedItems()
-            if sel:
+            if sel and sel[0].text(3) == path:
                 (sel[0].parent() or self.tree.invisibleRootItem()).removeChild(sel[0])
-            self._selected_path = ''
-            self.preview_lbl.setText('이동됨')
-            self.preview_lbl.setPixmap(QPixmap())
+            self._clear_selection('이동됨')
             QMessageBox.information(self, '완료', '이동되었습니다.')
         except Exception as e:
             QMessageBox.critical(self, '오류', f'이동 실패: {e}')

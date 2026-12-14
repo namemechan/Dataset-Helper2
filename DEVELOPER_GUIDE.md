@@ -35,7 +35,7 @@ v1.x의 tkinter 기반 평탄(flat) 파일 구조에서, v2.0.0부터 **역할�
   - **이 원칙은 한 번 깨진 적이 있습니다.** `analyzer_tab.py`에 파일시스템 조작 함수 5개가 직접 들어가 있던 회귀가 있었고, `core/dataset_analyzer.py`의 `BatchMover` 클래스로 이동시켜 복구했습니다(§5-F, §7.5 참고). 새 탭을 만들 때 "이 로직에 QWidget/QMessageBox가 전혀 안 보이는데도 탭 파일에 쓰고 있지 않은가"를 항상 점검하십시오.
 - **스레드 분리 + 예외 안전망:** 시간이 걸리는 모든 작업은 `ui/widgets/worker_base.py`의 **`SafeWorker`**(`QThread` 서브클래스)로 분리되어 백그라운드에서 실행됩니다. `run()`을 직접 오버라이드하지 않고 `work()`를 오버라이드하면, 내부에서 예외가 나도 `error` 시그널이 자동으로 emit되어 UI가 영구히 멈추지 않습니다. **새 워커를 만들 때는 반드시 `SafeWorker`를 상속**하십시오(§7.4).
 - **경로 중앙 관리 (exe 패키징 대응):** `utils/settings.py`의 `APP_DIR`이 "exe가 실행되는 폴더"와 "소스로 직접 실행할 때의 프로젝트 루트"를 동일한 방식으로 계산합니다. 설정·로그·실행취소·스냅샷 등 런타임에 생성되는 모든 파일이 **소스 실행과 exe 실행에서 완전히 동일하게 동작**합니다. 해당 폴더들은 소스에 포함되어 있지 않고, 앱 시작 시 `ensure_data_dirs()`가 없으면 자동으로 생성합니다.
-- **테마 중앙화:** 색상·폰트·크기 등 모든 디자인 토큰은 `ui/constants.py` 한 곳에만 정의되어 있고, `ui/styles/theme.py`가 이를 QSS 문자열로 변환해 앱 전체에 한 번에 적용합니다. 개별 위젯에서 `setStyleSheet()`을 산발적으로 호출하지 않습니다.
+- **테마 중앙화:** 색상·폰트·크기 토큰과 테마 리스너·스플리터 헬퍼는 `ui/constants.py`와 `ui/themes.py`에 정의되어 있고, `ui/styles/theme.py`의 `build_qss()`와 벡터 기반 `AppProxyStyle`이 이를 앱 전체에 일괄 적용합니다. 개별 위젯에서 `setStyleSheet()`을 산발적으로 호출하지 않습니다.
 - **공용 위젯 재사용 (DRY):** 줌/팬 캔버스, 이미지 뷰어, 숫자 정렬 트리 항목처럼 두 곳 이상에서 필요한 UI 패턴은 `ui/widgets/`에 한 번만 구현하고 각 탭에서 import해 씁니다. 이 원칙도 한 번 깨져서(`xy_plot_tab.py`와 `search_filter_tab.py`에 거의 동일한 코드가 복제) §6.3의 4종 위젯으로 통합한 적이 있습니다. **줌/팬, 이미지 뷰어, 정렬 가능한 트리가 필요하면 새로 만들지 말고 먼저 `ui/widgets/`를 확인**하십시오.
 - **설정 관리:** 사용자 설정은 JSON으로 영구 저장·로드됩니다. 메인 윈도우 및 9개 탭의 UI 상태는 `data/config/app_settings.json`에, 이미지 변환기 전용 설정은 `data/config/converter_config.json`에 별도로 저장됩니다.
 
@@ -58,7 +58,8 @@ Dataset-Helper-v2/
 │   ├── search_filter.py
 │   ├── duplicate_finder.py
 │   ├── dataset_analyzer.py    # DatasetAnalyzer, DatasetSnapshot, BatchMover, format_size_generic
-│   ├── complexity_tagger.py   # 이미지 지표 분석, 전체 데이터셋 기준선, 캡션 태깅
+│   ├── repeat_algorithms.py   # 추천·최적·균등·기하평균·안정형 평균 리핏 알고리즘
+│   ├── complexity_tagger.py   # 이미지 지표 분석(v11), 전체 데이터셋 기준선, 캡션 태깅
 │   └── xyz_plot_engine.py
 │
 ├── image/                     # 이미지 변환·메타데이터 전용 로직
@@ -67,14 +68,15 @@ Dataset-Helper-v2/
 │   └── metadata.py
 │
 ├── ui/                        # PySide6 UI 전체
-│   ├── constants.py           # 폰트·크기 등 정적 상수 + 테마 전환 시스템 (set_theme, current_colors, 리스너)
-│   ├── themes.py              # LIGHT_THEME / DARK_THEME 색상 팔레트 정의
-│   ├── main_window.py         # 메인 윈도우 (탭 컨테이너, 공통 툴바, 테마 토글 버튼)
+│   ├── constants.py           # 폰트·크기 상수 + 테마 리스너 + 스플리터 저장/복원 헬퍼
+│   ├── themes.py              # LIGHT_THEME / DARK_THEME 팔레트 (WCAG AA 대비 조율)
+│   ├── main_window.py         # 메인 윈도우 (공통 툴바, 상태바, 창/탭 상태 저장, 종료 시 워커 정리)
 │   ├── styles/
-│   │   └── theme.py           # 팔레트(dict) → QSS 변환 (build_qss(theme))
+│   │   ├── __init__.py        # AppProxyStyle, build_qss export
+│   │   └── theme.py           # 팔레트(dict) → QSS 변환 + 벡터 체크/라디오 AppProxyStyle
 │   ├── widgets/                # 여러 탭에서 공유하는 커스텀 위젯 (새 UI 만들기 전 항상 먼저 확인)
-│   │   ├── folder_selector.py     — FolderSelector
-│   │   ├── log_widget.py          — LogWidget
+│   │   ├── folder_selector.py     — FolderSelector (선택적 탐색기 열기 버튼 지원)
+│   │   ├── log_widget.py          — LogWidget (배치 lines_appended 지원)
 │   │   ├── worker_base.py         — SafeWorker
 │   │   ├── zoom_pan_label.py      — ZoomPanLabel
 │   │   ├── image_viewer.py        — ImageViewerDialog, pil_to_qimage, apply_exif_orientation
@@ -91,11 +93,18 @@ Dataset-Helper-v2/
 │       └── complexity_tab.py
 │
 ├── utils/                      # 공용 유틸리티
-│   ├── common.py               # 상수, 파일 판별, 파일 쌍 탐색, 포맷 유틸
-│   ├── logger.py               # 앱 전역 로거 싱글톤
-│   └── settings.py             # 경로 관리(APP_DIR 등) + 설정 저장/로드
+│   ├── common.py               # 상수(8종 이미지 확장자), 파일 쌍 탐색, monotonic RateLimiter 등
+│   ├── logger.py               # 앱 전역 로거 싱글톤 (propagate=False, _stats_lock)
+│   └── settings.py             # 경로 관리(APP_DIR 등) + 원자적 설정 저장/딥머지 로드
 │
-├── workspace/                  # 복잡도 태깅 기준선·이미지 분석 결과 (기본 저장 위치)
+├── tests/                      # unittest 기반 단위·알고리즘·오프스크린 UI 테스트
+│   ├── test_utils.py
+│   ├── test_core_ops.py
+│   ├── test_algorithms.py
+│   ├── test_image_and_plot.py
+│   └── test_ui_smoke.py
+│
+├── workspace/                  # 복잡도 태깅 기준선·이미지 분석 결과 (APP_DIR 기준 고정)
 └── data/                       # 실행 중 자동 생성 (소스에는 존재하지 않음)
     ├── config/                 # app_settings.json, converter_config.json
     ├── logs/                   # app_YYYY-MM-DD.log
@@ -128,19 +137,19 @@ image/*    --depends on-->  utils/logger                   (PySide6 import 없�
 | `tag_tab.py` | `core/tag_processor.py`, `utils/common.py`(`get_paired_files`) | `LogWidget` | `tag_processor.py` + `main.py`의 태그 탭 섹션 |
 | `converter_tab.py` | `image/converter_engine.py`, `image/file_utils.py`, `image/metadata.py`(간접, engine 경유), `utils/settings.py`(변환기 설정), `utils/common.py`(`RateLimiter`, `format_file_size`), `utils/logger.py` | `LogWidget`, `FolderSelector` | `image_converter_tab.py`, `image_converter_engine.py`, `image_settings.py`, `metadata_utils.py`, `stego_utils.py` |
 | `duplicate_tab.py` | `core/duplicate_finder.py` | `FolderSelector` | `duplicate_finder_tab.py`, `duplicate_finder.py` |
-| `analyzer_tab.py` | `core/dataset_analyzer.py`(`DatasetAnalyzer`, `DatasetSnapshot`, `BatchMover`, `format_size_generic`) | `FolderSelector`, `SafeWorker`, `NumericTreeItem` | `dataset_analyzer_tab.py`, `dataset_analyzer.py` (특히 `BatchMoveWindow`, `SnapshotWindow` 클래스) |
-| `search_filter_tab.py` | `core/search_filter.py` | `FolderSelector`, `SafeWorker`, `ImageViewerDialog`, `NumericTreeItem` | `search_filter_tab.py`, `search_filter.py` (특히 `ImageViewerWindow`, `_show_result_log`) |
+| `analyzer_tab.py` | `core/dataset_analyzer.py`, `core/repeat_algorithms.py` | `FolderSelector`, `SafeWorker`, `NumericTreeItem` | `dataset_analyzer_tab.py`, `dataset_analyzer.py` (특히 `BatchMoveWindow`, `SnapshotWindow` 클래스) |
+| `search_filter_tab.py` | `core/search_filter.py`, `utils/common.py`(`RateLimiter`), `utils/logger.py` | `FolderSelector`, `SafeWorker`, `ImageViewerDialog`, `NumericTreeItem` | `search_filter_tab.py`, `search_filter.py` (특히 `ImageViewerWindow`, `_show_result_log`) |
 | `xy_plot_tab.py` | `core/xyz_plot_engine.py` (행/열 결정 로직은 임의로 손대지 말 것 — §7.2) | `SafeWorker`, `ImageViewerDialog`(상속해 `_XYPreviewDialog`로 확장) | `xyz_plot_tab.py`, `xyz_plot_engine.py` |
-| `complexity_tab.py` | `core/complexity_tagger.py`, Pillow, NumPy, OpenCV | `FolderSelector`, `SafeWorker` | 신규 탭 (v2.1.0) |
+| `complexity_tab.py` | `core/complexity_tagger.py`, `utils/common.py`(`RateLimiter`), `utils/settings.py`(`APP_DIR`), Pillow, NumPy, OpenCV | `FolderSelector`, `SafeWorker` | 신규 탭 (v2.1.0) |
 
 ### 공용 위젯 역방향 참조 — 이 위젯을 고치면 영향받는 탭
 
 ```
 ui/widgets/worker_base.py (SafeWorker)
-    사용처: 9개 탭의 워커 12개 전부 (rename_tab x2, single_file_tab, tag_tab,
-            converter_tab, duplicate_tab, analyzer_tab x2, search_filter_tab,
+    사용처: 9개 탭의 워커 13개 전부 (rename_tab x2, single_file_tab, tag_tab,
+            converter_tab, duplicate_tab, analyzer_tab x2, search_filter_tab x2,
             xy_plot_tab x2, complexity_tab). 시그니처(work() 오버라이드, error 시그널)를
-            바꾸면 12곳 전부 영향을 받는다.
+            바꾸면 13곳 전부 영향을 받는다.
 
 ui/widgets/zoom_pan_label.py (ZoomPanLabel)
     사용처: ui/widgets/image_viewer.py 내부에서만 직접 사용.
@@ -176,9 +185,9 @@ ui/widgets/numeric_tree_item.py (NumericTreeItem, SORT_KEY_ROLE)
 
 | 파일 | 역할 |
 |:---|:---|
-| `common.py` | `IMAGE_EXTENSIONS`, `TEXT_EXTENSION`, `PERSON_COUNT_TAGS` 상수. `is_image_file`/`is_text_file` 판별. `get_paired_files`(이미지-텍스트 쌍 탐색). `process_with_multicore`(멀티프로세싱 래퍼). `format_number`/`format_file_size`/`calculate_progress`/`estimate_remaining_time` 포맷 헬퍼. `RateLimiter`(GUI 업데이트 과다 방지). |
-| `logger.py` | `AppLogger` 클래스와 전역 싱글톤 `logger`. 콘솔·파일 핸들러는 `setup()`으로 한 번만 초기화하며, PySide6 GUI 핸들러는 `add_gui_handler()`로 UI 레이어에서 동적으로 붙인다(로거 자체는 Qt를 import하지 않음). |
-| `settings.py` | 경로: `APP_DIR`(실행 기준 폴더), `DATA_DIR`, `LOG_DIR`, `UNDO_DIR`과 `ensure_data_dirs()`. 설정: `load_app_settings`/`save_app_settings`(메인 윈도우+9개 탭 통합 설정), `load_converter_settings`/`save_converter_settings`(이미지 변환기 전용, 기본값은 `_default_converter_settings()`). |
+| `common.py` | `IMAGE_EXTENSIONS`(8종: `.jpg .jpeg .png .gif .webp .bmp .tif .tiff`), `TEXT_EXTENSION`, `PERSON_COUNT_TAGS` 상수. `is_image_file`/`is_text_file` 판별. 단일 패스 대소문자 무관 `get_paired_files`. `process_with_multicore`(1건 이하 우회 및 상한 제한 풀). 음수·대용량 가드 `format_file_size`, `total<=0` 가드 `estimate_remaining_time`. `time.monotonic()` 기반 `RateLimiter`. |
+| `logger.py` | `AppLogger` 클래스와 전역 싱글톤 `logger`. `propagate=False`와 단일 `_ModuleFilter`, `setup()` 재호출 시 기존 핸들러 닫기, `_stats_lock` 스레드 안전 통계 복사본 반환(`get_statistics()`), UI 레이어 동적 `add_gui_handler()`. |
+| `settings.py` | 경로: `APP_DIR`, `DATA_DIR`, `LOG_DIR`, `UNDO_DIR`와 `ensure_data_dirs()`. 설정: `_atomic_write_json` 원자적 저장, `_deep_merge` + dict 타입 검증 기반 `load_app_settings`/`load_converter_settings`(기본 확장자 6그룹 포함). |
 
 `APP_DIR`은 `sys.frozen`(PyInstaller exe 여부)을 확인해 결정되므로, 이 파일을 수정할 때는 항상 두 환경(소스 실행 / exe 실행) 모두에서 같은 동작을 하는지 확인해야 합니다.
 
@@ -188,9 +197,9 @@ ui/widgets/numeric_tree_item.py (NumericTreeItem, SORT_KEY_ROLE)
 
 | 파일 | 역할 |
 |:---|:---|
-| `converter_engine.py` | 단일 이미지 변환(`convert_image`), 배치 변환(`batch_convert_images` — 순차/멀티프로세싱 분기, 일시정지·중지 콜백 지원), EXIF 방향 보정(`orient_image`), 품질·리사이즈 적용. `prepare_image_for_format`은 JPEG가 지원하지 않는 알파 채널을 흰 배경으로 합성하고, 리사이즈 결과가 0px이 되지 않게 보장한다. `batch_convert_images`의 반환값 `original_paths` 키는 변환 후 원본 삭제 기능과 연동된다. |
-| `file_utils.py` | 디렉터리 스캔(`scan_directory`), 출력 경로 생성(`generate_output_filename`/`generate_output_filename_to_input`), 파일 충돌 처리(`handle_file_conflicts`/`handle_file_conflicts_for_input` — skip/overwrite/rename 3종), 파일 정보·백업(`get_file_info`/`create_backup`). `scan_directory`는 설정·호출부 호환을 위해 `png`와 `.png` 형식을 모두 허용한다. |
-| `metadata.py` | v1.x의 `metadata_utils.py` + `stego_utils.py`를 통합한 모듈. EXIF/PNG텍스트 추출(`extract_exif_data`/`extract_png_text_chunks`/`extract_all_metadata`), AI 생성 도구 감지(`detect_ai_generator_type`), 저장 옵션 준비(`prepare_save_options`), LSB 스테가노그래피 임베딩·추출(`embed_stealth_pnginfo`/`extract_stealth_pnginfo`, `STEALTH_SIGNATURES` 4종: alpha/rgb x 압축유무). |
+| `converter_engine.py` | 단일 이미지 변환(`convert_image` — `JPG`→`JPEG`, 애니메이션 `save_all=True`, `tempfile.mkstemp`/`os.replace` 원자적 저장), 배치 변환(`batch_convert_images` — 출력 경로 사전 예약, 청크 풀 기반 일시정지·중지, 동일 파일 덮어쓰기 `original_paths` 제외), `orient_image`(회전 후 Orientation 초기화), `prepare_image_for_format`(`16비트 I;16*`/`I`, `CMYK`, `PA`/`LA`/`P`/컬러 키 투명도 흰 배경 합성 및 WEBP 선택적 `webp_white_bg` 흰색 배경 처리), `apply_quality_settings(..., quality_enabled=...)`. |
+| `file_utils.py` | `os.scandir` 기반 `scan_directory`, `_sanitize_filename` 경로·포맷 가드 포함 출력 경로 생성, `reserve_output_path`(사전 예약 충돌 방지), `validate_file_access(..., 'w')`, 비덮어쓰기 `create_backup`. |
+| `metadata.py` | EXIF/PNG텍스트/`jpeg_comment` 추출·보존, AI 도구 감지, `prepare_save_options`(`preserve_enabled` 반영 및 EXIF 딥카피 + 비-bytes 태그 `41729` 제거). NumPy 벡터화 LSB 스테가노그래피(`embed_stealth_pnginfo`/`extract_stealth_pnginfo`): 표준 column-major 15B 시그니처 쓰기/읽기 + 레거시 row-major 16B NUL-패딩 읽기 폴백, 헤더 슬라이스 조기 판별, 용량 초과 `ValueError` 및 손상 페이로드 `None` 반환. JPEG 파일은 Stealth 검사를 생략. |
 
 이미지 변환기 전용 설정 스키마는 더 이상 `image/`에 있지 않고 `utils/settings.py`의 `_default_converter_settings()`로 통합되어 있다.
 
@@ -201,112 +210,97 @@ ui/widgets/numeric_tree_item.py (NumericTreeItem, SORT_KEY_ROLE)
 ## 5. 비즈니스 로직 모듈 (`core/`)
 
 ### A. 이름 변경 — `rename_processor.py`
-`RenameProcessor` 클래스(정적 메서드 모음). `rename_file_pairs`는 UUID 기반 고유 임시 이름 → 최종 이름의 2단계 전략으로 충돌을 방지하며, 단계 중 실패하면 가능한 파일을 원래 이름으로 되돌린다. 처리 후 `save_undo_info`로 `data/undo/undo_rename_*.json`을 생성한다. `undo_rename`은 가장 최근 undo 파일을 찾아 역순으로 복구하며, 일부 복구에 실패하면 이력을 지우지 않아 재시도할 수 있다. `preview_rename`은 실제 파일을 건드리지 않고 변경 결과만 미리 계산한다.
+`RenameProcessor` 클래스(정적 메서드 모음). `_validate_base_name`으로 금지 문자·경로 탈출을 사전 검증하고, 하나의 `.txt`를 여러 이미지가 공유하는 경우 중단한다. `rename_file_pairs`는 UUID 기반 고유 임시 이름 → 최종 이름의 2단계 전략으로 순방향 번호 이동·스왑·Windows 대소문자 전용 리네임까지 충돌 없이 처리하며, 단계 중 실패하면 2단계 롤백으로 가능한 파일을 원래 이름으로 되돌린다. undo JSON은 마이크로초 타임스탬프와 `.resolve()` 경로로 저장하며, `undo_rename` 역시 2단계 복구를 수행하고 일부 실패 시 이력을 지우지 않아 재시도할 수 있다. `preview_rename`도 동일하게 기본 이름을 사전 검증한 뒤 미리보기를 생성한다.
 
 ### B. 단일 파일 찾기 — `file_manager.py`
-`FileManager(folder_path)` 클래스. `find_single_images`/`find_single_texts`로 짝 없는 파일을 자연 숫자 순서로 탐색하고, `delete_files`/`move_files`로 처리한다. 이동 대상에 같은 이름이 있으면 `_1`, `_2`를 붙여 기존 파일을 보존한다.
+`FileManager(folder_path)` 클래스. 공용 `IMAGE_EXTENSIONS` 8종과 단일 패스 대소문자 무관 `_scan_stems`로 `.bmp`/`.tiff` 등 짝 있는 파일의 오탐을 막고, `find_single_images`/`find_single_texts`·`delete_files`/`move_files`를 제공한다. `move_files`는 빈 `dest_folder` 가드와 호이스팅된 `dest.resolve()`/`used_names` 집합으로 대량 이동 시 충돌 회피와 성능을 보장한다.
 
 ### C. 태그 처리 — `tag_processor.py`
-`TagProcessor` 클래스(정적 메서드 모음). 핵심은 `process_tags_logic(content, options)`이며, 다음 순서로 옵션을 적용한다:
+`TagProcessor` 클래스(정적 메서드 모음). `process_single_file`은 `utf-8-sig`로 BOM을 처리하되 원본 줄끝 개행을 유지한다. 핵심 `process_tags_logic(content, options)`은 다음 순서로 옵션을 적용한다:
 
 0. 선택한 줄바꿈 처리 (`use_newline_process`) — CRLF/CR을 LF로 정규화한 뒤 줄바꿈 삭제, `, ` 치환, 첫 줄만 유지 중 하나를 수행. 태그 파싱 전에 적용된다.
-1. 누락 인원수 태그 주입 (`use_missing_tag`)
+1. 누락 인원수 태그 주입 (`use_missing_tag`, `PERSON_COUNT_TAGS` 정확 일치 판별)
 2. 태그 치환 (`use_replace`)
 3. 인접 태그 접두/접미 수정 (`use_neighbor_modify`)
-4. CSV 기반 특수 처리 (`use_csv_process` + `csv_tags_set`) — 추가/치환/삭제 3모드
+4. CSV 기반 특수 처리 (`use_csv_process` + `csv_tags_set`, 빈 입력 안전 처리) — 추가/치환/삭제 3모드
 5. 삭제 (`use_delete`, 조건부 포함)
-6. 인원수·solo·사용자지정 태그 이동 + 추가 (`use_move_person`/`use_move_solo`/`use_move_custom`/`use_add`, 조건부 포함)
-7. 문자 정리: 괄호 앞에 백슬래시를 추가하되 이미 백슬래시로 이스케이프된 괄호는 유지한다. 언더바 치환은 예외 문자가 하나라도 들어 있는 태그 전체를 건너뛴다.
+6. 인원수·solo·사용자지정 태그 이동 + 추가 (`use_move_person`/`use_move_solo`/`use_move_custom`/`use_add`, 조건부 포함, 이동 여부 `did_move` 정확 판별)
+7. 문자 정리: 괄호 앞에 백슬래시를 추가하되 백슬래시 패리티(`\\(` vs `\\\\(`)로 이중 이스케이프를 구분한다. 언더바 치환은 예외 문자가 하나라도 들어 있는 태그 전체를 건너뛴다.
 
-`(new_content, changes)`를 반환한다. `process_folder`는 `process_with_multicore`로 여러 파일을 병렬 처리하며, 변경된 파일의 원본 내용을 모아 `save_undo_info`로 `data/undo/undo_tag_*.json`을 생성한다.
+`(new_content, changes)`를 반환한다. `process_folder`는 `ThreadPoolExecutor`와 명시적 에러 플래그(`_process_single_file_ex`)로 파일명에 `'오류'`가 포함된 정상 파일도 오판 없이 처리하며, `undo_last_processing`은 `fail == 0`일 때만 undo 파일을 삭제한다(상대 경로 실패 시 절대 경로 fallback 지원). `preview_tag_processing`은 최소 옵션 딕셔너리(`.get()`)도 안전하게 처리한다.
 
 > 주의: 4번(CSV 처리)은 한 번 구현에서 완전히 빠진 적이 있다(`tag_tab.py`는 옵션을 만들어 넘기는데 `process_tags_logic`에 처리 분기 자체가 없었음). `tag_tab.py`의 `_build_options()`가 채우는 키(`use_csv_process`, `csv_tags_set`, `csv_mode`, `csv_add_pos`, `csv_input_text`)와 `process_tags_logic`이 실제로 `options.get(...)`하는 키가 1:1로 일치하는지, 옵션을 추가할 때마다 양쪽을 함께 grep해 확인하는 습관이 필요하다.
 
 ### D. 검색 및 분류 — `search_filter.py`
-`FileEntry` 데이터 클래스(이미지/텍스트 경로, 크기·해상도·태그를 지연 평가하는 프로퍼티 제공). 조건 평가는 `entry_passes_filter`가 담당하며, 조건 딕셔너리 구조는 `{'mode': 'unused'|'and'|'or'|'not', 'type': 'filename'|'size'|'resolution'|'tag', ...}`이다. AND/NOT은 교집합, OR은 합집합으로 결합된다. `search_files`는 해상도 조건이 있을 때만 `ThreadPoolExecutor`로 병렬 사전 로드를 수행한다(PIL 이미지 열기가 GIL을 해제하므로 스레드풀이 효과적). `process_entries`로 삭제·이동·복사를 수행하며, `get_orphan_warning`으로 짝을 잃을 파일을 사전에 알려준다.
+`FileEntry` 데이터 클래스(센티넬 `_UNSET` 기반 크기·해상도·태그·`tag_set` 지연 캐싱 및 `preload()`). 조건 평가는 `entry_passes_filter`가 담당하며, 다중 `NOT` 태그(`'a | b'`)는 드 모르간 법칙(`mode in ('or', 'not')`)으로 정확히 평가하고 빈 크기/해상도 입력은 `not` 모드에서도 통과시킨다. `search_files`는 단일 패스 대소문자 무관 `_collect_entries`와 비차단 취소·선택적 `preload()`를 사용한다. `process_entries`는 빈 `dest_folder`·동일 폴더 이동을 막고 `target_type='both'` 이동/복사 시 `_reserve_paired_stem`으로 이미지와 `.txt`의 충돌 스템을 동기화한다.
 
 ### E. 중복/유사 이미지 찾기 — `duplicate_finder.py`
-`DuplicateFinder` 클래스. `scan_files`로 이미지 목록을 수집한 뒤, `find_duplicates`가 종횡비 기준 1차 그룹화 → MD5/dHash/태그 유사도 계산(모두 `ThreadPoolExecutor` 병렬) → `UnionFind` 자료구조로 그룹핑하는 순서로 동작한다. `range_threshold`를 지정하면 단일 임계값이 아닌 범위 전체의 그룹을 한 번에 계산하는 "범위 검색 모드"로 동작해, `{'mode': 'range', 'md5': {...}, 'dhash': {threshold: {...}}}` 형태로 반환한다.
+`DuplicateFinder` 클래스. `scan_files`로 이미지(`IMAGE_EXTENSIONS` 8종) 목록을 수집한 뒤, 크기 사전 필터(`get_file_size_worker`)로 유일 크기 파일의 불필요한 MD5 해시를 건너뛴다. `match_resolution=True`는 연속 로그 비율(`abs(log_ar_a - log_ar_b) <= log(1.02)`)로 비교하며, `compute_dhash_worker`는 투명 RGBA를 흰 배경에 합성하고 JPEG `draft()`로 디코드를 가속한다. dHash 비교는 `threshold <= 0` O(N) 버킷, `1..15`(`N >= 200`) Multi-Index Hashing(MIH), 슬라이딩 윈도우를 조합하며, 태그 비교는 역색인 기반 Jaccard 계산으로 고속화했다. 그룹핑은 비재귀 반복형 경로 압축 `UnionFind`를 사용하며, 범위 검색 모드(`range_threshold`)는 MD5 그룹을 최상위 `'md5'`로 분리하고 `'dhash'` 구간은 누적 Union-Find 단일 패스로 생성한다.
 
-### F. 데이터셋 분석 — `dataset_analyzer.py`
+### F. 데이터셋 분석 — `dataset_analyzer.py` + `repeat_algorithms.py`
 세 부분으로 구성된다.
 
-- `DatasetAnalyzer`: `make_buckets`(면적 보존형 버킷 목록 생성), `get_bucket_size`/`rebucketize`(이미지를 버킷에 배정), `analyze_folder_worker`/`scan_directories`(폴더별 분석, `process_with_multicore`로 병렬화), `calculate_recommend_repeats`(C+B 혼합 방식 리핏 추천), `calculate_waste`(낭비 슬롯·낭비율·총 스텝 계산).
-- `DatasetSnapshot`: `collect`(현재 데이터셋 상태 수집), `save`/`load`(JSON 직렬화, 저장 경로는 `utils.settings.DATA_DIR / 'snapshots'`), `list_snapshots`(최신순 목록), `compare`(정확 매칭 → 폴더명 기준 퍼지 매칭 → 추가/삭제 분류 3단계 비교 전략).
-- `BatchMover` (UI 레이어에서 분리되어 이곳으로 이동한 클래스): `folder_size`/`count_files`(통계), `process_one_folder`(이동/복사 + 중복 처리 3종: skip/number/merge, merge 시 파일명 충돌은 `_resolve_file_conflict`로 `_000001` 스타일 번호를 붙이고 캡션 `.txt`도 동반 처리). 모듈 레벨 함수 `format_size_generic`도 함께 제공된다(`DatasetSnapshot.format_size`와 별개로 소수점 표기 방식이 달라 분리됨).
-  - `ui/tabs/analyzer_tab.py`의 `_BatchMoveDialog`/`_BatchMoveWorker`는 이 클래스를 호출만 하고, 실제 파일시스템 조작은 절대 탭 파일에 직접 작성하지 않는다(§1, §7.5 참고).
+- `DatasetAnalyzer`: `make_buckets`(면적 보존 및 경계 보정), `_best_bucket_index`(로그 비율 `abs(log(orig_ar / b_ar))` 대칭 매칭), `_is_ar_mismatch`(대칭형 1.3배 초과 기준), `analyze_folder_worker`/`scan_directories`(루트 및 비-리프 폴더 이미지 포함 스캔, `rebucketize_with_mismatches`로 스캔 없이 미스매치 재계산), `calculate_waste`(`batch_total<=0` 가드) 및 `calculate_pooled_waste`(kohya-ss 통합 버킷 기준 낭비율·스텝 계산).
+- `core/repeat_algorithms.py`: 추천·최적·균등·기하평균(`geomean`)·안정형 평균 리핏 알고리즘 제공. `_solve` 상한을 `max(2.0, factor)`로 보정해 `tolerance > 2.0`에서도 정상 동작하며, 탐색 리핏 상한은 4096(안정형 평균 기본 상한 10)이다.
+- `DatasetSnapshot` & `BatchMover`: `DatasetSnapshot.collect`는 루트·비-리프 폴더 이미지와 `pair_count`를 수집·비교한다. `BatchMover`는 Windows 금지 문자(`|`) 대신 `{dest_name}_{n}` 폴더명을 사용하고 자기 경로 이동을 차단하며, `dup='merge'` 시 단일 스캔과 `_allocate_shared_stem`으로 `.txt` 짝 파일까지 동반 충돌 회피한다.
 
 ### G. XY표 만들기 — `xyz_plot_engine.py`
-`FolderEntry`(폴더 경로+라벨), `XYPlotConfig`(dataclass, 모든 렌더링 옵션을 담는 설정 객체), `BuildResult`(성공 여부, 미리보기용 `image`, 저장용 원본 `full_image`, 오류 메시지). 핵심 함수는 `build_plot(config, progress_callback=None)`이며, 행/열 개수 결정 로직이 가장 중요하다:
-- `fill_mode == 'grid'`이고 `config.grid_rows`/`grid_cols`가 0보다 크면, 폴더 개수나 이미지 개수와 무관하게 그 값을 그대로 사용한다. 0이면 자동(폴더 수 / 폴더당 최대 이미지 수)으로 대체된다.
-- `folder_axis`(`AXIS_ROW`/`AXIS_COL`)에 따라 "폴더축 개수"와 "이미지축 개수"가 화면상 행/열 중 어디에 매핑되는지가 반전된다.
-
-`build_preview(config, progress_callback=None)`은 `build_plot`을 호출한 뒤 결과가 너무 크면(긴 변 1600px 초과) 미리보기용으로 축소하고, `full_image`에는 원본을 그대로 보존한다. 공개 별칭 `collect_images`(내부 `_collect_images`)는 `xy_plot_tab.py`의 "자동 격자 생성" 기능이 폴더별 이미지 수를 세기 위해 외부에서 호출한다. `save_image`/`save_preview_image`로 최종 저장한다.
+`FolderEntry`, `XYPlotConfig`, `BuildResult`. 핵심 함수 `build_plot(config, progress_callback=None)`은 2-패스 스트리밍 빌드로 이미지를 한 번씩 순차 로드·배치해 대용량 그리드 메모리 사용량을 크게 줄이고, `@lru_cache` 폰트 로드·`_to_rgb_white_bg`(투명 `P`/`LA` 흰 배경 합성)·`METHOD_CROP`의 `math.ceil` 크롭으로 검은 1px 테두리 결함을 제거했다. `row_labels_extra` 빈 칸 인덱스 보존, 빈 그리드 `RESIZE_CUSTOM` 선검사, `FONT_FIT` 실제 렌더링 폭 기반 이진 탐색, 경계 클램핑 `_draw_grid`를 지원한다.
 
 > v2.0.0 회귀 주의사항 (가장 자주 깨졌던 영역): 이 파일은 리팩토링 과정에서 두 차례 문제가 있었다.
 > 1. 행/열 결정 로직이 임의로 재작성되어 `grid_rows`/`grid_cols` 설정이 무시되고 항상 폴더 수·이미지 수로 강제되는 회귀.
 > 2. `build_preview()`에 애초에 `progress_callback` 파라미터가 없어서 `xy_plot_tab.py`의 워커가 호출하면 `TypeError`가 나던 버그.
 >
-> 현재는 원본 알고리즘으로 복원되어 있으므로, 이 파일을 다시 수정할 때는 반드시 위 두 항목이 깨지지 않는지 단위 테스트로 확인해야 한다. 검증 방법: 폴더 3개·이미지 2개씩인 테스트 데이터로 `grid_rows=2, grid_cols=5` (폴더·이미지 수와 다른 값)를 주고 `build_plot()` 결과 이미지 크기가 그 값을 따르는지 픽셀 단위로 확인한다.
+> 현재는 원본 알고리즘과 계약을 보존하고 있으므로, 이 파일을 수정할 때는 반드시 위 두 항목이 깨지지 않는지 `tests/test_image_and_plot.py`를 포함해 단위 테스트로 확인해야 한다.
 
 ### H. 복잡도 태깅 — `complexity_tagger.py`
-`ComplexityTagger`가 데이터셋 이미지 분석, 기준선 관리, 캡션 태깅을 담당한다. UI는 `ui/tabs/complexity_tab.py`의 `ComplexityTab`/`_AttributeWorker`이며 실제 계산은 이 모듈에서 수행한다.
+`ComplexityTagger`가 데이터셋 이미지 분석, 기준선 관리, 캡션 태깅을 담당한다. 기본 워크스페이스는 `APP_DIR/workspace/`에 고정되며 `psutil` 기반 stale `.lock` PID 복구, 비파괴 원자적 CSV 덮어쓰기(`_write_cache_atomic`)를 지원한다. UI는 `ui/tabs/complexity_tab.py`의 `ComplexityTab`/`_AttributeWorker`이다.
 
-- **계산 지표:** `ATTRS`의 밝기·채도·대비·색온도·복잡도 5개 값을 이미지 행 단위로 `image_data.csv`에 저장한다. `analyze_image()`는 투명도를 흰 배경에 합성하고 RGB로 변환한 뒤, 선택한 계산 해상도 설정을 적용한다. 아래 다섯 값은 모두 이 분석용 RGB에서 계산하며 CSV의 `width`/`height`는 원본 해상도다.
-  - **밝기 (`brightness`)** — `RGB → L`로 변환한 8비트 휘도의 평균을 255로 나눈다. 식으로는 `mean(L) / 255`이며 범위는 `[0, 1]`이다. 픽셀 전체의 평균 휘도를 하나의 값으로 요약해 밝고 어두운 이미지의 분포를 비교하기 위한 지표다. 장면 의미나 국소 밝기 차이를 판별하는 값은 아니다.
-  - **채도 (`saturation`)** — 픽셀마다 `max(R,G,B) - min(R,G,B)`를 구하고 그 평균을 255로 나눈다. 범위는 `[0, 1]`이다. RGB 채널 간 색차 폭을 직접 평균해 이미지 전체의 색상 강도를 단순하게 요약한다. HSV 채도와는 다른 값이며, 무채색은 0이고 채널 차이가 큰 픽셀이 많을수록 커진다.
-  - **대비 (`contrast`)** — `RGB → L` 휘도의 표준편차를 255로 나눈다. 식은 `std(L) / 255`, 범위는 `[0, 1]`이다. 평균이 아닌 휘도 분산을 사용해 밝고 어두운 픽셀의 분포 폭을 측정하는 전역 지표다. 국소 대비나 에지 개수를 직접 세지는 않는다.
-  - **색온도 (`color_temperature`)** — RGB 각 채널의 평균 `mean_R`, `mean_G`, `mean_B`를 구해 `(mean_R - mean_B) / (mean_R + mean_B)`로 계산한다. 분모가 0이면 0을 반환한다. 값은 `[-1, 1]` 범위이며 음수는 푸른 쪽, 양수는 붉은 쪽으로 치우친 색 균형을 나타낸다. 적색과 청색 평균의 균형을 정규화해 이미지 밝기 규모의 영향을 줄이는 간단한 색조 proxy다. 물리 단위 켈빈이나 실제 광원의 색온도 추정값은 아니다. 등급 이름은 `very_cool`부터 `very_warm`까지 사용한다.
-  - **복잡도 (`complexity`)** — 아래의 복잡도 알고리즘 v9에서 계산한다. LAB 색공간의 공간 기울기와 그 분포를 분석한 뒤 `[0, 1)`로 압축한 값이다. 밝기·채도·대비와 중복되지 않도록 평균 색상이나 에지 개수를 별도 가산 항으로 더하지 않는다.
-- **기준선과 등급:** 기준선 계산은 발견된 전체 이미지 중 분석 성공한 행을 대상으로 한다. 자동 경계값은 정렬된 값의 5/25/75/95 백분위수이며 `percentile()`은 `(n-1) × p/100` 위치에서 선형 보간한다. 네 경계로 5단계 등급을 나누고, 색온도는 전용 등급 문자열을 쓴다. 따라서 자동 등급은 해당 기준선 데이터셋 안에서의 상대 위치다. 다른 데이터셋에서도 같은 절대 점수/등급을 보장하는 규격화 점수로 해석하면 안 된다.
-- **수동 경계값:** `set_manual_thresholds()`는 지표 범위 안의 엄격한 오름차순 경계값 4개를 검증한다. `recalibrate()`는 수동 경계값을 유지하고 자동 경계값만 전체 성공 이미지 값으로 갱신한다. JSON 기준선을 가져오면 기존 경계값은 고정 경계로 취급한다.
-- **기준선은 항상 전체 이미지:** `calibrate()`는 모든 발견 이미지에 대해 캐시를 확인하고, 누락·변경된 이미지만 `multiprocessing.Pool`로 분석한다. 기준선 통계에는 전체 성공 행이 들어간다. 샘플 비율은 UI와 API에서 제거되었으며 설정 메타데이터도 100% 전체 데이터셋 기준으로 기록한다.
-- **계산 해상도:** `analyze_image(path, resolution)`은 원본, 10~100% 비율 축소, 가로·세로 컷오프를 지원한다. 비율/컷오프 축소에는 Pillow BOX 필터를 사용하고, 컷오프는 입력 상자에 맞춰 원본 비율대로 축소하며 확대하지 않는다. 모든 지표 계산은 이 분석 RGB 이미지에서 이뤄지지만 CSV의 `width`/`height`는 원본 해상도다. 원본 해상도 모드는 크기 제한 없이 분석하므로 메모리와 처리 시간은 이미지 크기에 따라 증가한다.
-- **복잡도 알고리즘 v9 상세:** `complexity()`는 학습 모델 없이 OpenCV/NumPy로 계산한다. 이 값은 “사물 수”나 사람이 느끼는 의미상의 복잡도를 직접 예측하는 값이 아니라, 색상 경계와 질감의 강도·공간적 분포·다중 스케일 지속성을 결합한 휴리스틱 점수다.
+- **계산 지표 (`METRIC_VERSION = 'v11'`):** `ATTRS` 5개 값을 분석용 RGB(투명도 흰 배경 합성, 선택 계산 해상도 적용)에서 NumPy 벡터화로 계산하고 원본 해상도(`width`/`height`)와 함께 CSV에 저장한다.
+  - **밝기 (`brightness`)** — `lum = (0.299*R + 0.587*G + 0.114*B) / 255.0`의 평균 `mean(lum)` (`[0, 1]`).
+  - **채도 (`saturation`)** — `mx = max(R,G,B)/255`, `mn = min(R,G,B)/255`, `chroma = mx - mn`일 때 `clip(mean((chroma / (mx + 0.05)) * 1.05), 0, 1)`. 저명도 원색 이미지의 채도를 살리면서 순수 암부 양자화 노이즈는 억제한다.
+  - **대비 (`contrast`)** — 휘도 `lum`의 표준편차 `std(lum)` (`[0, 1]`).
+  - **색온도 (`color_temperature`)** — `(mean_R - mean_B) / (mean_R + mean_B + 12.75)`. 극암부에서 분모가 0에 가까워질 때 값이 튀지 않도록 분모 안정화 상수 `12.75`를 둔다(`[-1, 1]` 범위 내).
+  - **복잡도 (`complexity`)** — 아래 LAB 공간 기울기/다중 스케일 알고리즘 계산(`_complexity_from_array`, `np.bincount` 방향 히스토그램 벡터화).
+- **기준선, 캐시 및 태그 처리:** `calibrate()`는 O(N) 평균·표준편차 계산을 수행하고 `metric`의 알고리즘 키(`_METRIC_ALGO_KEYS`)만 비교해 불필요한 재계산을 줄인다. `split_tag()`는 캡션 맨 끝뿐 아니라 중간에 섞인 `지표=등급` 토큰까지 인식·분리하며, `remove_tags(recursive=False)`는 빠른 비재귀 스캔으로 동작한다.
+- **복잡도 세부 단계 (`_complexity_from_array`, `v11`에서는 기본 지표 보정 및 벡터화 적용):**
   1. **LAB 변환과 상대 패치 격자.** 분석 RGB를 OpenCV의 8비트 CIE LAB으로 변환하고 float32로 계산한다. 이미지의 짧은 변이 16px보다 작으면 `too_small` 오류다. 긴 변을 기준으로 약 32칸이 되도록 `ny = max(1, round(h / max(h,w) × 32))`, `nx = max(1, round(w / max(h,w) × 32))`를 정한다. 따라서 패치 수는 종횡비에 따라 달라지고 고정 픽셀 크기의 타일을 반복 배치하지 않는다.
-  2. **세 스케일의 픽셀 상대 단위.** 원본, 절반, 1/4 크기 영상에서 계산한다. 축소는 `INTER_AREA`를 쓴다. 각 스케일의 미분값을 `pixel_unit = 긴 변 / (768 × 2^스케일)`로 보정해 긴 변 768px인 기준 크기와 비교 가능한 단위로 맞춘다. 스케일별 패치 디테일은 `0.5 × 원본 + 0.3 × 절반 + 0.2 × 1/4`로 합친다. 원본만의 미세 반응에 점수가 쏠리는 것을 줄이면서 더 큰 구조도 반영하려는 가중치다.
-  3. **2차 잔차로 노이즈 바닥 추정.** 각 LAB 채널에 `[[1,-2,1],[-2,4,-2],[1,-2,1]]` 고주파 잔차 커널을 적용한다. 절댓값 잔차를 만든 다음 이미지 긴 변의 약 `1/48` 크기인 창으로 나눠 창별 평균을 구하고, 그 평균들의 10백분위수를 선택한다. 이를 `sqrt(pi/2)/6`과 곱해 채널의 노이즈 추정치로 만든다. 낮은 쪽 백분위수를 쓰는 이유는 구조가 많은 창의 에지/질감 잔차가 노이즈 추정을 끌어올리는 현상을 완화하려는 것이다. 이는 통계적 잡음만 완벽히 분리하는 추정기가 아니라, 매끈한 영역을 노이즈 기준으로 삼는 휴리스틱이다.
-  4. **노이즈 억제 기울기 응답.** 각 채널에 3×3 Sobel 미분을 적용하고 `pixel_unit`으로 상대 단위화한다. `sigma = max(noise_sigma × pixel_unit, 1) × sqrt(12)`로 하한을 둔 스케일을 정한 뒤 기울기 크기 `m = hypot(gx, gy)`를 구한다. 응답은 `log1p(max(m - 3 × sigma, 0) / sigma)`다. 노이즈 기준의 3배 이하 반응은 0으로 두고, 그보다 큰 반응은 로그로 압축한다. 따라서 강한 경계 한두 개가 점수를 과도하게 지배하지 않도록 하면서, 여러 경계/질감의 누적량을 반영한다. LAB의 L 응답은 전부 반영하고 a/b 색차 응답은 합산 후 0.35 가중한다: `detail = L + 0.35 × (a + b)`.
-  5. **공간 분포에 대한 디테일 점수.** 각 스케일의 픽셀 응답을 상대 패치 격자 크기로 면적 평균해 패치별 값으로 만든다. 세 스케일 가중합을 `d_i`라 하면 기본 점수는 일반화 평균 `detail_score = (mean(d_i^1.5))^(1/1.5)`다. 산술 평균보다 강한 디테일 영역을 더 반영하지만 제곱 평균만큼 극단값에 민감하지 않다. 활성 패치는 `d_i > 0.25`로 정의하고, 전체 중 활성 패치 비율을 `active_fraction`으로 기록한다. 활성 임계값은 경험적으로 설정된 고정 알고리즘 상수이며 모든 이미지에 절대적으로 맞는 지각 임계값이라는 뜻은 아니다.
-  6. **패턴 다양성 보정.** 원본 스케일의 기울기 구조 텐서로 방향을 `π` 범위의 8개 방향 bin에 양자화하고, 활성 패치마다 디테일 강도로 가중한 방향 히스토그램을 만든다. 활성 패치가 2개 이상이면 패치별 방향 분포, 세 스케일의 상대 디테일 비율, L 대 색차 디테일 비율을 descriptor로 구성한다. descriptor의 평균으로부터의 Hellinger 거리 평균은 패치 사이 패턴 차이를 나타낸다. 전체 방향 히스토그램의 정규화 엔트로피와 이 거리(참조 0.30으로 0~1 제한)를 1:1로 결합해 `raw_diversity`를 만든다. 패치가 적을 때 이 값이 불안정해지는 것을 줄이기 위해 중립 사전값 0.5, 강도 6의 수축을 적용한다: `diversity = (active_count × raw_diversity + 6 × 0.5) / (active_count + 6)`. 활성 패치가 2개 미만이면 `raw_diversity=0.5`다. 반복 패턴은 다양성이 낮을 수 있지만 반복되는 질감의 디테일 강도는 앞 단계의 `detail_score`에 남는다.
-  7. **스케일 지속성 보정.** 활성 패치에서 스케일별 평균 디테일을 `fine`, `half`, `quarter`라 할 때 `persistence = clip((0.6 × half + 0.4 × quarter) / (fine + 1e-6), 0, 1)`로 계산한다. 원본에서만 나타나고 축소 시 사라지는 미세 반응을 노이즈 가능성이 더 큰 것으로 보고 낮게 반영하려는 항이다. 반대로 실제 초미세 질감도 축소 과정에서 사라질 수 있으므로 이 항은 미세 질감 과소평가 가능성이 있다. 활성 패치가 없으면 지속성은 1로 둔다.
-  8. **최종 결합과 압축.** `core = detail_score × (0.75 + 0.25 × diversity) × (0.6 + 0.4 × persistence) × (0.8 + 0.2 × active_fraction)`이며, 최종값은 `complexity = core / (1 + core)`다. 보정 인자들은 다양성 `[0.75,1]`, 지속성 `[0.6,1]`, 활성 면적 `[0.8,1]` 범위의 곱셈 조정으로 기본 디테일 강도를 제한적으로 보정한다. 마지막 변환은 큰 `core`가 1에 무한히 가까워질수록 증가폭이 줄어드는 단조 압축이며 결과 범위는 `[0,1)`다. 보정 인자가 제한적이어도 이미지 간 점수 순위가 바뀔 수 있으므로 각 항의 영향은 실제 표본으로 점검해야 한다.
-- **복잡도 해석과 한계:** 복잡도는 이미지의 해상도/대비와 구조적으로 중복되는 반응을 줄이기 위해 크기 상대 단위, 노이즈 바닥, 다중 스케일, 패턴 분포를 사용한다. 다만 이 정규화는 해상도·노이즈 영향을 완전히 제거한다는 보장이 아니며, 상수는 사람의 복잡도 판단을 대상으로 보정된 표준값이 아니다. 특히 저대비 노이즈, 매우 미세한 질감, 반복 무늬, 적은 활성 패치의 점수는 위 휴리스틱 선택에 영향을 받는다. 새 수식을 바꾸거나 상수를 조정하면 `METRIC_VERSION`을 올려 기존 캐시를 무효화하고, 합성 패턴뿐 아니라 실제 대표 이미지에서 단색/단순 그래픽/사진/고주파 질감/반복 무늬의 순위와 해상도 차이를 함께 검토한다.
-- **기준선 호환성 및 캐시:** `metric` 메타데이터에는 알고리즘 버전(`METRIC_VERSION`), 분석 해상도 옵션, Pillow/NumPy/OpenCV 버전을 기록한다. 메타데이터가 달라지면 이전 CSV 캐시는 무효화하고 다시 계산한다. 태그 적용도 기준선과 현재 해상도 설정이 일치하는지 검증한다. 동일 파일은 크기와 `mtime_ns`가 맞을 때 캐시에서 재사용한다.
-- **결과 재사용/저장:** 워크스페이스는 `calibration.json`(기준선·경계값)과 `image_data.csv`(이미지별 원시 지표·상태)를 함께 보관한다. `import_existing()`은 둘 중 선택한 파일에서 기준선/캐시를 가져온다. UI 저장 모드는 덮어쓰기·다른 경로·이름 뒤 숫자 추가이며, 기준선 이름은 직접 입력 또는 현재 시각으로 정한다.
-- **캡션 태그:** `format_tag()`는 각 지표의 등급을 `brightness=...` 형식으로 만든다. `run_tagging()`은 이미지와 같은 이름의 `.txt`에 기존 캡션을 보존하면서 태그를 추가하고, 파일 쓰기는 임시 파일 후 `os.replace()`로 교체한다. 캡션 생성·완전 태깅 캡션 건너뛰기는 UI 옵션이다. `remove_tags()`는 캐시/기준선에 접근하지 않고 5개 지표 태그만 제거한다.
-- **병렬 처리:** 이미지 분석은 상단 사용 코어 수로 프로세스 풀을 만들며 OpenCV 내부 스레드는 `cv2.setNumThreads(1)`로 제한해 프로세스 간 과도한 스레드 중첩을 막는다.
-
-새 평가 지표나 분석 해상도 처리 방식을 바꾸면 `METRIC_VERSION`과 호환성 메타데이터를 함께 갱신한다. `FIELDS` CSV 열 순서, 캐시 무효화, 기준선/태그 작업의 resolution 전달도 같이 점검해야 한다. UI 옵션 변경은 `get_settings()`와 `load_settings()`를 함께 수정한다.
+  2. **세 스케일의 픽셀 상대 단위.** 원본, 절반, 1/4 크기 영상에서 계산한다. 축소는 `INTER_AREA`를 쓴다. 각 스케일의 미분값을 `pixel_unit = 긴 변 / (768 × 2^스케일)`로 보정해 긴 변 768px인 기준 크기와 비교 가능한 단위로 맞춘다. 스케일별 패치 디테일은 `0.5 × 원본 + 0.3 × 절반 + 0.2 × 1/4`로 합친다.
+  3. **2차 잔차로 노이즈 바닥 추정.** 각 LAB 채널에 `[[1,-2,1],[-2,4,-2],[1,-2,1]]` 고주파 잔차 커널을 적용하고 긴 변 `1/48` 창 평균의 10백분위수를 `sqrt(pi/2)/6`과 곱해 노이즈를 추정한다.
+  4. **노이즈 억제 기울기 응답.** 3×3 Sobel 미분을 `pixel_unit`으로 정규화해 `log1p(max(m - 3 × sigma, 0) / sigma)`를 구하고 `detail = L + 0.35 × (a + b)`로 합친다.
+  5. **공간 분포에 대한 디테일 점수.** 상대 패치 격자별 가중합 `d_i`로 일반화 평균 `(mean(d_i^1.5))^(1/1.5)`와 활성 패치(`d_i > 0.25`) 비율을 계산한다.
+  6. **패턴 다양성 보정.** 8방향 구조 텐서 히스토그램(`np.bincount`)과 다중 스케일 descriptor 간 Hellinger 거리, 사전 수축(`6 × 0.5`)으로 `diversity`를 구한다.
+  7. **스케일 지속성 보정.** `persistence = clip((0.6 × half + 0.4 × quarter) / (fine + 1e-6), 0, 1)`로 미세 노이즈성 반응을 감쇠시킨다.
+  8. **최종 결합과 압축.** `core = detail_score × (0.75 + 0.25 × diversity) × (0.6 + 0.4 × persistence) × (0.8 + 0.2 × active_fraction)` → `complexity = core / (1 + core)` (`[0, 1)`).
+- **테스트 실행:** `$env:QT_QPA_PLATFORM='offscreen'; python -m unittest discover -s tests -v` (`core/`·`image/` 내 `PySide6` 비의존 검증 포함).
 
 ---
 
 ## 6. UI 레이어 (`ui/`)
 
 ### 6.1 메인 윈도우 — `main_window.py`
-`MainWindow(QMainWindow)`. 상단 툴바(작업 폴더 선택 `FolderSelector` + 사용 코어 `QSpinBox`, 코어 영역은 `QSizePolicy.Fixed`로 감싸 폴더 입력창이 늘어나도 잘리지 않게 보호됨)와 `QTabWidget`(9개 탭)으로 구성된다. 폴더·코어 값이 바뀌면 `_broadcast_folder`/`_broadcast_cores`로 관련 탭에 즉시 전달한다. `closeEvent`에서 모든 탭의 `get_settings()`를 모아 `data/config/app_settings.json`에 저장한다.
+`MainWindow(QMainWindow)`. 상단 툴바(작업 폴더 `FolderSelector(..., show_open_btn=True)` + 사용 코어 `QSpinBox` + 테마 토글 버튼), `QTabWidget`(9개 탭), 하단 `QStatusBar`(현재 탭·실제 적용 경로〔작업 폴더/독립 경로/입력 폴더/XY표 폴더〕 및 `(하위폴더포함)` 여부·코어·테마 실시간 요약)로 구성된다. 코어 수는 OS 한도에 맞춰 클램프하고 `_broadcast_folder`/`_broadcast_cores`로 탭에 전달한다. 창 크기·최대화 여부·마지막 활성 탭(`window_width`, `window_height`, `window_maximized`, `active_tab_index`)을 저장/복원(모니터 작업 영역 클램프)하며, `closeEvent`에서는 9개 탭 전체의 `stop_workers()` 호출 후 `converter_tab.save_settings_on_close()`와 앱 설정을 저장한다. 인터랙션은 오조작 방지를 위해 **보수적 원칙**(드래그 앤 드롭 및 전역 단축키 미적용)을 유지한다.
 
 각 탭은 다음 두 메서드를 구현해 `MainWindow`와 연동된다. 이 계약은 모든 탭이 예외 없이 지켜야 하며, 새 탭을 추가할 때 가장 먼저 구현해야 할 부분이다.
 ```python
 def get_settings(self) -> dict: ...   # 종료 시 저장할 현재 UI 상태
 def load_settings(self, s: dict) -> None: ...  # 시작 시 복원
 ```
-공통 작업 폴더·코어 수를 사용하는 탭은 추가로 `set_folder(folder: str)` / `set_num_cores(n: int)`를 구현한다. (§2.5의 "설정 스키마를 바꿀 때" 항목도 같이 참고)
+공통 작업 폴더·코어 수를 사용하는 탭은 추가로 `set_folder(folder: str)` / `set_num_cores(n: int)`와 종료 안전용 `stop_workers()`를 구현한다. (§2.5의 "설정 스키마를 바꿀 때" 항목도 같이 참고)
 
 ### 6.2 디자인 시스템 — `themes.py`, `constants.py`, `styles/theme.py`
 
-색상은 **두 개의 팔레트(라이트/다크)를 실행 중에 전환**할 수 있는 동적 시스템으로 관리된다. 색상 외의 폰트·크기·간격은 여전히 `constants.py`의 정적 상수다.
+색상은 **두 개의 팔레트(라이트/다크)를 실행 중에 전환**할 수 있는 동적 시스템으로 관리된다. 색상 외의 폰트·크기·간격과 스플리터 저장 헬퍼(`get_splitter_sizes`/`restore_splitter_sizes`)는 `constants.py`에 정의된다.
 
-- **`ui/themes.py`** — `LIGHT_THEME`/`DARK_THEME` 두 딕셔너리(`Theme` TypedDict)에 모든 색상을 정의한다. 라이트는 눈부심을 낮춘 부드러운 크림+테라코타 톤, 다크는 차콜(그래파이트)+딥 블루 톤으로 구성한다. `get_theme(name)`으로 이름을 주면 해당 팔레트를 반환하며, 모르는 이름이면 `DEFAULT_THEME_NAME`('dark', 잘못된 입력에 대한 안전한 폴백일 뿐 시작 테마와는 무관함)으로 대체한다.
-- **`ui/constants.py`** — 폰트(`FONT_*`)·크기(`BTN_MIN_*`, `INPUT_MIN_HEIGHT` 등)·간격(`SPACING_*`, `PADDING_*`) 정적 상수와, 테마 전환 시스템 자체를 담당한다.
-  - `set_theme(name)` — 활성 테마를 바꾸고 등록된 모든 리스너를 호출한다.
-  - `get_theme_name()` — 현재 활성 테마 이름(`'light'`|`'dark'`)을 반환한다.
-  - `current_colors()` — 현재 활성 팔레트를 딕셔너리로 반환한다. **색상이 필요한 모든 곳은 이 함수를 호출 시점에 불러와야 한다** — `from ui.constants import COLOR_XXX` 같은 정적 import는 더 이상 존재하지 않는다(값을 한 번 복사해버려서 테마 전환에 반응하지 못하기 때문).
-  - `INITIAL_THEME_NAME` — **앱을 처음 실행했을 때(저장된 설정이 없을 때) 보여줄 테마.** 현재 값은 `'light'`. `DEFAULT_THEME_NAME`(themes.py, 폴백용)과 역할이 다르므로 혼동하지 않는다.
-  - `register_theme_listener(callback)` / `unregister_theme_listener(callback)` — §7.6 참고.
-- **`ui/styles/theme.py`** — `build_qss(theme)`가 팔레트 딕셔너리를 받아 QSS 문자열로 조립한다. `main.py`가 시작 시 한 번, `main_window.py`의 테마 토글 버튼이 클릭될 때마다 `app.setStyleSheet(build_qss(새_팔레트))`를 다시 호출해 전체 앱에 즉시 반영한다.
+- **`ui/themes.py`** — `LIGHT_THEME`/`DARK_THEME` 두 딕셔너리(`Theme` TypedDict)에 색상을 정의한다. WCAG AA(4.5:1 이상) 텍스트/강조 버튼 대비를 충족하도록 명도와 채도를 조율했다. `get_theme(name)`으로 팔레트를 반환한다.
+- **`ui/constants.py`** — 폰트(`FONT_*`)·크기(`BTN_MIN_*`, `INPUT_MIN_HEIGHT` 등)·간격(`SPACING_*`, `PADDING_*`) 정적 상수와 테마 전환 리스너, 스플리터 헬퍼를 제공한다.
+  - `set_theme(name)` — 활성 테마를 바꾸고 등록된 모든 리스너를 호출한다(`RuntimeError`가 난 죽은 위젯 리스너는 자동 해제).
+  - `get_theme_name()` / `current_colors()` — 활성 테마 이름과 현재 팔레트 반환.
+  - `INITIAL_THEME_NAME` — 저장된 설정이 없을 때 최초 표시 테마 (`'light'`).
+  - `get_splitter_sizes(splitter, fallback)` / `restore_splitter_sizes(splitter, value)` — 숨겨진 탭의 `[0, 0]`이 저장되지 않도록 보호하며 스플리터 비율을 저장·복원한다.
+- **`ui/styles/theme.py`** — `build_qss(theme)`(QSS 문자열 생성)와 `AppProxyStyle(QProxyStyle)`(외부 아이콘 파일 없이 `QPainter`로 체크박스 ✓·트리스테이트·라디오 ●를 직접 그리는 벡터 스타일)을 제공한다. `QStyleSheetStyle` 래핑 환경에서도 중복 적용을 막기 위해 `QApplication`의 `_has_app_proxy_style` 동적 속성으로 설치 여부를 판별한다. QSS에는 `[accent="true"]:disabled`, `[danger="true"]:disabled`, `QComboBox:focus`, `QSplitter::handle:hover`, `QStatusBar` 규칙과 960px 최소 폭 대응용 `QTabBar::tab` 패딩이 포함된다.
 
-위젯 코드에서 `#7c6fcd` 같은 색상 리터럴이나 `90px` 같은 크기를 직접 쓰지 않고, 색상은 `current_colors()['키']`로, 크기는 `constants.py`의 정적 상수로 참조한다. 개별 위젯의 `setStyleSheet()` 호출은 가능한 지양하고(꼭 필요한 경우 `setProperty('accent', True)`처럼 QSS 선택자용 속성을 다는 방식을 사용한다 — `QPushButton[accent="true"]` 참고), **QSS 전역 규칙으로 처리할 수 없어 인라인 `setStyleSheet()`을 써야만 하는 경우(QScrollArea 배경, 격자 셀 등)는 반드시 §7.6의 리스너 패턴을 따른다.** 버튼 크기를 한꺼번에 조정하고 싶으면 개별 탭이 아니라 `constants.py`의 `BTN_MIN_WIDTH`/`BTN_MIN_HEIGHT`와 `theme.py`의 padding 값만 고치면 전체에 일괄 반영된다. 색상 톤 자체를 조정하려면 `ui/themes.py`의 두 딕셔너리 값만 고치면 된다(다른 파일을 건드릴 필요 없음).
+위젯 코드에서 색상 리터럴이나 고정 px를 임의로 쓰지 않고, 색상은 `current_colors()['키']`로, 크기는 `constants.py` 상수로 참조한다. 개별 위젯 스타일 분기는 `setProperty('accent', True)`/`setProperty('danger', True)`를 우선 사용하고, 인라인 `setStyleSheet()`을 써야 할 때만 §7.6 리스너 패턴을 따른다.
 
 ### 6.3 공용 위젯 — `widgets/`
 
@@ -314,27 +308,27 @@ def load_settings(self, s: dict) -> None: ...  # 시작 시 복원
 
 | 위젯/클래스 | 파일 | 역할 | 현재 사용처 |
 |:---|:---|:---|:---|
-| `FolderSelector` | `folder_selector.py` | `[경로 입력창][찾아보기]` 한 줄 위젯. `path_changed` 시그널, `path()`/`set_path()`/`is_valid()` 제공. | 메인 윈도우 툴바 + 4개 탭의 "독립 경로" 입력 |
-| `LogWidget` | `log_widget.py` | 스레드 안전 로그 뷰어. `append_line()`이 내부적으로 시그널을 emit하므로 워커 스레드에서 직접 호출해도 안전. 접두사(`[성공]`/`[오류]`/`[경고]`)로 자동 색상(`current_colors()` 호출 시점에 동적 결정). | rename/single_file/tag/converter 탭 |
-| `SafeWorker` | `worker_base.py` | `QThread` 베이스. `run()` 대신 `work()`를 오버라이드하면 예외 발생 시 자동으로 `error(str)` 시그널이 emit된다(트레이스백 포함). §7.4 참고. | 9개 탭의 워커 12개 전부 |
+| `FolderSelector` | `folder_selector.py` | `[경로 입력창][찾아보기]` (+선택적 `[열기]` 탐색기 버튼) 위젯. `path_changed`, `path()`/`set_path()`/`is_valid()`. | 메인 윈도우 툴바(`show_open_btn=True`) + 4개 탭 "독립/저장 경로" |
+| `LogWidget` | `log_widget.py` | 스레드 안전 로그 뷰어. `append_line()` 단건과 배치 `lines_appended`(`setUpdatesEnabled(False)` + `beginEditBlock()`) 지원. | rename/single_file/tag/converter 탭 |
+| `SafeWorker` | `worker_base.py` | `QThread` 베이스. `run()` 대신 `work()`를 오버라이드하면 예외 발생 시 자동으로 `error(str)` 시그널이 emit된다(트레이스백 포함). §7.4 참고. | 9개 탭의 워커 13개 전부 |
 | `ZoomPanLabel` | `zoom_pan_label.py` | 마우스 위치 중심 줌 + 좌클릭 드래그 팬을 지원하는 `QLabel`. `QScrollArea`와 줌/맞춤 콜백을 주입받아 동작. | `image_viewer.py` 내부 전용 (직접 쓰지 않음) |
-| `ImageViewerDialog` | `image_viewer.py` | 이미지 1장을 줌/팬/맞춤/1:1로 보는 다이얼로그. `from_path()`로 파일 경로에서 바로 생성(EXIF 회전 보정 포함), 또는 `QImage`를 직접 넘겨 생성. `extra_toolbar_widgets`로 툴바에 버튼 추가 가능. 인라인 색상(힌트 텍스트, 캔버스 배경)은 테마 리스너로 자동 갱신된다(§7.6). | `search_filter_tab.py` (직접), `xy_plot_tab.py`의 `_XYPreviewDialog`(상속) |
+| `ImageViewerDialog` | `image_viewer.py` | 이미지 1장을 줌/팬/맞춤/1:1로 보는 다이얼로그. `QImageReader.setAutoTransform(True)` + null 가드 + `done()`/`closeEvent()` 리스너 해제 포함. | `search_filter_tab.py` (직접), `xy_plot_tab.py`의 `_XYPreviewDialog`(상속) |
 | `NumericTreeItem`, `SORT_KEY_ROLE` | `numeric_tree_item.py` | `QTreeWidget` 컬럼별 숫자 정렬 키 지원. 사용법은 §2.5의 "역방향 참조" 항목 참고. | `analyzer_tab.py`, `search_filter_tab.py` |
 
 ### 6.4 탭 — `tabs/`
-각 탭은 `QWidget`을 상속한 독립 클래스이며, 무거운 작업은 그 탭 파일 안에 비공개(`_` 접두사) `SafeWorker` 서브클래스로 분리되어 있다. 어떤 탭이 어떤 `core`/`image` 모듈과 어떤 공용 위젯에 의존하는지는 §2.5 파일 종속성 매트릭스를 참고한다(중복을 피하기 위해 여기서는 모듈명만 빠르게 나열한다).
+각 탭은 `QWidget`을 상속한 독립 클래스이며, 9개 탭 모두 최소 창 크기 `960×680` 내에서 `minimumSizeHint()`가 잘리지 않도록 설계되어 있고, 스플리터 레이아웃을 갖춘 탭들은 사용자 분할 비율을 저장·복원한다. 워커 완료 시그널은 `QThread.finished` 충돌을 막기 위해 `result_ready`(또는 `complexity_tab`의 `done`)를 사용한다.
 
 | 탭 파일 | 클래스 | 주요 워커/다이얼로그 |
 |:---|:---|:---|
-| `rename_tab.py` | `RenameTab` | `_RenameWorker`, `_UndoWorker` |
-| `single_file_tab.py` | `SingleFileTab` | `_FindWorker` |
-| `tag_tab.py` | `TagTab` | `_TagWorker`. CSV 기반 처리, 인접 태그 수정 등 모든 옵션을 좌측 스크롤 패널에 배치 |
-| `converter_tab.py` | `ConverterTab` | `_ConvertWorker`. 진행률은 `RateLimiter`로 과도한 UI 갱신을 방지 |
-| `duplicate_tab.py` | `DuplicateTab` | `_SearchWorker`. 트리에 그룹/항목을 계층 표시, 미리보기 패널 동적 리사이즈 |
-| `analyzer_tab.py` | `AnalyzerTab` | `_ScanWorker`, `_BatchMoveDialog`+`_BatchMoveWorker`, `_SnapshotDialog`(`_SaveSnapshotDialog`/`_LoadSnapshotDialog`/`_SnapshotInfoPanel` 포함) |
-| `search_filter_tab.py` | `SearchFilterTab` | `_SearchWorker`, `_ResultLogDialog`. 조건 4종(미사용/AND/OR/NOT) 라디오 그룹은 `_make_mode_row` 헬퍼로 생성 |
-| `xy_plot_tab.py` | `XYPlotTab` | `_PreviewWorker`, `_SaveWorker`, `_XYPreviewDialog`(별도 팝업), `_FolderRow`. 가장 복잡한 탭이며 §7.2에 상세 기술 |
-| `complexity_tab.py` | `ComplexityTab` | `_AttributeWorker`. 이미지 지표·기준선·캡션 태깅을 `core/complexity_tagger.py`에 위임 |
+| `rename_tab.py` | `RenameTab` | `_RenameWorker`, `_UndoWorker`, 진행 표시바, 주요 입력 툴팁 |
+| `single_file_tab.py` | `SingleFileTab` | `_FindWorker`, 탐색 주 버튼(`accent="true"`), 진행 표시바, 툴팁 |
+| `tag_tab.py` | `TagTab` | `_TagWorker`, 좌측 스크롤 옵션 패널, 진행 표시바, 툴팁 |
+| `converter_tab.py` | `ConverterTab` | `_ConvertWorker`, 좌측 스크롤 패널, 단일/전체 확장자 동기화, `RateLimiter` |
+| `duplicate_tab.py` | `DuplicateTab` | `_SearchWorker`, 트리/캐시된 미리보기 리사이즈, 스플리터 비율 저장, 툴팁 |
+| `analyzer_tab.py` | `AnalyzerTab` | `_ScanWorker`, `_BatchMoveDialog`+`_BatchMoveWorker`, `_SnapshotDialog`, 기하평균 버튼, 통합 버킷 요약 |
+| `search_filter_tab.py` | `SearchFilterTab` | `_SearchWorker`, `_ActionWorker`, `_ResultLogDialog`, `RateLimiter`, `eventFilter` 미리보기 클릭 |
+| `xy_plot_tab.py` | `XYPlotTab` | `_PreviewWorker`, `_SaveWorker`, `_XYPreviewDialog`, `_FolderRow`, 스플리터 비율 저장, §7.2 사양 |
+| `complexity_tab.py` | `ComplexityTab` | `_AttributeWorker`, 상단 스크롤 + 수직/수평/세부 3중 스플리터, `RateLimiter`, 캐시된 미리보기 |
 
 ---
 
@@ -376,9 +370,10 @@ def load_settings(self, s: dict) -> None: ...  # 시작 시 복원
 1. `class _MyWorker(SafeWorker):` 로 선언 (`QThread` 직접 상속 금지)
 2. `run()` 대신 `def work(self) -> None:` 구현
 3. 호출부에서 `worker.error.connect(self._on_worker_error)` 연결 — 이 연결을 빠뜨리면 예외가 조용히 무시되는 것과 똑같은 결과가 된다
-4. `_on_worker_error(self, traceback_text: str)` 슬롯에서 최소한 `_set_busy(False)`로 UI 잠금을 풀고 `QMessageBox.critical`로 알릴 것
+4. 완료 시그널은 `QThread.finished` 내장 시그널과 충돌하지 않도록 `result_ready`(또는 `done`) 이름으로 정의한다
+5. `_on_worker_error(self, traceback_text: str)` 슬롯에서 최소한 `_set_busy(False)`로 UI 잠금을 풀고 `QMessageBox.critical`로 알릴 것
 
-> 과거에 8개 워커 중 6개가 이 패턴 없이 `QThread.run()`을 직접 구현하고 있었고, `duplicate_tab.py`의 검색 워커는 한술 더 떠 예외를 빈 결과(`{}`)로 바꿔 반환해 사용자가 실패 사실조차 알 수 없게 되어 있었다. 현재는 9개 탭의 12개 워커 전부 `SafeWorker`로 통일되어 있다. 새 워커를 추가하면서 이 패턴을 따르지 않으면 회귀다.
+> 과거에 8개 워커 중 6개가 이 패턴 없이 `QThread.run()`을 직접 구현하고 있었고, `duplicate_tab.py`의 검색 워커는 한술 더 떠 예외를 빈 결과(`{}`)로 바꿔 반환해 사용자가 실패 사실조차 알 수 없게 되어 있었다. 현재는 9개 탭의 13개 워커 전부 `SafeWorker`로 통일되어 있으며 `MainWindow.closeEvent`에서 전 탭 `stop_workers()`로 안전 종료한다. 새 워커를 추가하면서 이 패턴을 따르지 않으면 회귀다.
 
 ### 7.5 UI/로직 분리 위반 사례 — analyzer_tab의 BatchMover
 
@@ -408,18 +403,57 @@ def closeEvent(self, event) -> None:
     super().closeEvent(event)
 ```
 
-`set_theme(name)`이 호출되면 등록된 모든 콜백이 순서대로 실행된다. 콜백 안에서 예외(`RuntimeError`, 보통 이미 삭제된 C++ 위젯을 건드릴 때 발생)가 나도 조용히 무시하고 나머지 콜백은 계속 실행되므로, 해제를 깜빡한 위젯 하나가 전체 테마 전환을 막는 일은 없다 — 다만 그렇다고 해제를 생략해도 된다는 뜻은 아니며, 탭처럼 프로그램 종료까지 살아있는 위젯은 해제하지 않아도 무방하지만 다이얼로그는 반드시 `closeEvent`에서 해제한다(그러지 않으면 다이얼로그를 열고 닫을 때마다 콜백 리스트가 계속 늘어난다).
+`set_theme(name)`이 호출되면 등록된 모든 콜백이 순서대로 실행된다. 콜백 안에서 이미 삭제된 C++ 위젯을 건드려 `RuntimeError`가 발생하면 `set_theme()`이 해당 리스너를 목록에서 자동 해제하므로 누수나 테마 전환 중단을 방지할 수 있다 — 다만 다이얼로그 등 일시적 위젯은 `done()`/`closeEvent`에서 직접 `unregister_theme_listener`로 해제하는 것을 원칙으로 한다.
 
 새로 인라인 색상이 필요한 위젯을 만들 때 체크리스트:
 1. 정말 QSS 전역 선택자(`QWidget[objectName="..."]` 등)로 처리할 수 없는지 먼저 검토한다 — 대부분의 경우는 가능하다.
 2. 정말 인라인이 필요하면, 그 위젯을 `self.xxx`로 인스턴스 속성화한다(나중에 콜백에서 다시 칠하려면 참조가 필요하다).
 3. `_apply_theme_colors()` 메서드를 만들어 그 안에서 `current_colors()`로 색을 다시 가져와 칠한다.
 4. `__init__`에서 `register_theme_listener(self._apply_theme_colors)`로 등록한다.
-5. 일시적 위젯(다이얼로그)이면 `closeEvent`에서 `unregister_theme_listener`로 해제한다.
+5. 일시적 위젯(다이얼로그)이면 `done()`/`closeEvent`에서 `unregister_theme_listener`로 해제한다.
 
 ---
 
 ## 8. 버전 기록 (Changelog)
+
+### v2.2.0 (2026-12-14)
+
+#### 버그 수정 및 안정성 강화
+- **공통 유틸/설정/로거 (`utils/`):** `IMAGE_EXTENSIONS` 8종 통일, 단일 패스 대소문자 무관 `get_paired_files()`, `format_file_size()` 음수·대용량 가드, `estimate_remaining_time()` `total<=0` 가드, `time.monotonic()` `RateLimiter` 전환. `settings.py`에 `_atomic_write_json`·`_deep_merge`·JSON dict 타입 검증 적용. `logger.py` `propagate=False`·핸들러 정리/`close()`·`_stats_lock` 스레드 안전 통계 복사본 반환.
+- **이미지·메타데이터 (`image/`):** `file_utils.py` 경로 치환/예약·`validate_file_access('w')`·비덮어쓰기 백업 수정. `converter_engine.py` `orient_image()` 회전 후 Orientation 초기화, `CMYK`/`PA`/`LA`/`I;16` 변환, `JPG`→`JPEG` 및 `save_all=True`, 원자적 저장, 청크 풀 일시정지/중지, 동일 파일 덮어쓰기 `original_paths` 보호, WEBP 변환 시 선택적 투명 배경 흰색 합성(`webp_white_bg`) 옵션 지원. `metadata.py` `prepare_save_options()` `preserve_enabled=False` 반영 및 EXIF `41729` 비-bytes 태그 안전 제거.
+- **비즈니스 로직 (`core/`):** `rename_processor.py` 2단계 임시 파일 리네임으로 순방향 이동·스왑·Windows 대소문자 전용 변경 및 2단계 롤백/공유 `.txt` 차단. `file_manager.py` `.bmp`/`.tiff` 오탐 수정 및 빈 `dest_folder` 가드. `tag_processor.py` BOM/원본 개행·이중 백슬래시 패리티·`PERSON_COUNT_TAGS` 정확 일치·부분 실패 시 undo 보존·`'오류'` 파일명 안전 처리. `search_filter.py` `NOT` 드 모르간 법칙 수정, 빈 크기/해상도 `not` 모드 통과, `both` 이동/복사 시 페어 스템 동기화. `xyz_plot_engine.py` `METHOD_CROP` `math.ceil` 검은 1px 테두리 제거, 투명 `P`/`LA` 흰 배경 합성, `row_labels_extra` 빈 인덱스 유지, 빈 그리드 `RESIZE_CUSTOM` 가드.
+- **UI & 스레드 (`ui/`):** 워커 완료 시그널 `QThread.finished` 충돌 → `result_ready`로 분리, `search_filter_tab.py` 비동기 `_ActionWorker`·`eventFilter`·`RateLimiter.is_allowed()` 수정, 전 탭 재진입 가드 및 `MainWindow.closeEvent` 전 탭 `stop_workers()` 적용, `ConverterTab` 단일 확장자 해제/`JPG` 그룹 매핑/`_on_undo` 덮어쓰기 보호, `ComplexityTab._remove` 비재귀 인자 수정, `XYPlotTab` `+ 폴더 추가` bool 무시 및 테마 전환 시 커스텀 격자 라벨 보존, `ImageViewerDialog` 스크롤 줌·null `QImage`·`done()` 리스너 해제 수정.
+
+#### 성능 최적화
+- NumPy 벡터화 LSB 패킹 및 헤더 조기 슬라이싱(`image/metadata.py`)으로 비스테가노 이미지 즉시 판별.
+- `ComplexityTagger.calibrate()` O(N²) → O(N) 표준편차 호이스팅, `np.bincount` 방향 히스토그램 벡터화, 단일 항목 `Pool` 우회, 비재귀 `remove_tags()` 최적화.
+- `DuplicateFinder` 파일 크기 사전 필터(MD5), JPEG `draft()` 디코드, MIH(Multi-Index Hashing) dHash 가속, 역색인 태그 Jaccard, 누적 Union-Find 범위 모드 단일 패스, 반복형 경로 압축 `UnionFind`.
+- `FileEntry` 지연 캐시/프리로드(`search_filter.py`), `@lru_cache` 폰트 및 2-패스 스트리밍 `build_plot` (`xyz_plot_engine.py`), UI `setUpdatesEnabled` 일괄 갱신·`QImageReader.setScaledSize`·캐시된 미리보기 픽스맵 재사용·배치 `LogWidget.lines_appended`.
+
+#### 알고리즘 고도화
+- **스테가노 PNGInfo (`metadata.py`):** 표준 column-major 15바이트 시그니처 임베딩·추출 구현 및 레거시 row-major 16바이트 NUL-패딩 읽기 폴백 유지.
+- **데이터셋 분석 (`dataset_analyzer.py`, `repeat_algorithms.py`):** 로그 비율 대칭 버킷 매칭, 대칭 1.3배 종횡비 미스매치, `calculate_pooled_waste`(kohya-ss 통합 버킷 낭비율), `geomean` 기하평균 알고리즘 및 UI 버튼, `_solve` 상한 `max(2.0, factor)` 수정, 비-리프 폴더 스캔·스냅샷 `pair_count`·Windows 안전 `BatchMover` 합치기 구현.
+- **복잡도 태깅 `METRIC_VERSION='v11'` (`complexity_tagger.py`):** 저명도 채도 보정 및 암부 색온도(`+12.75`) 안정화, 캡션 중간 복잡도 태그 `split_tag()`, `_METRIC_ALGO_KEYS` 캐시 매칭, `psutil` PID 기반 stale `.lock` 복구, `APP_DIR/workspace/` 고정.
+- **중복 탐색 (`duplicate_finder.py`):** 연속 로그 종횡비(`<= log(1.02)`) 비교 및 투명 RGBA 흰 배경 합성 dHash.
+
+#### UI/UX 및 디자인 시스템 개선
+- **WCAG AA 대비 & QSS 마감 (`themes.py`, `theme.py`):** 라이트/다크 팔레트 가독성 상향, `[accent="true"]:disabled`·`[danger="true"]:disabled` 규칙 추가, 보조 버튼 hover 위계 정리, `QComboBox:focus`·4px `QSplitter::handle:hover`·`QStatusBar` 스타일 보완.
+- **벡터 인디케이터 (`AppProxyStyle`):** 외부 에셋 없이 `QPainter`로 체크박스(✓)·트리스테이트·라디오(●)를 렌더링(`_has_app_proxy_style` 속성으로 재설정 방지).
+- **반응형 레이아웃 & 상태 영속화:** 9개 탭 바 패딩 조정 및 `ComplexityTab`/`ConverterTab` 스크롤·분할로 최소 창 `960×680` 내 완전 수용, `MainWindow` 상단 `FolderSelector` 탐색기 열기 버튼·하단 `QStatusBar`(탭별 독립 경로/입력 폴더/XY표 폴더 및 `(하위폴더포함)` 실시간 반영)·창 크기/최대화/`active_tab_index` 저장·복원, 5개 스플리터 탭 비율 저장, `RenameTab`/`SingleFileTab`/`TagTab` 진행 표시바 및 주요 옵션 툴팁 추가(드래그 앤 드롭·전역 단축키는 보수적 원칙상 미적용).
+
+#### 자동화 테스트 스위트 구축 (`tests/`)
+- stdlib `unittest` 기반 테스트 5종(`test_utils.py`, `test_core_ops.py`, `test_algorithms.py`, `test_image_and_plot.py`, `test_ui_smoke.py`) 총 40개 테스트를 구축해 오프스크린 Qt 환경까지 회귀 검증을 자동화했다.
+
+### v2.1.1 (2026-10-18)
+
+#### 데이터셋 분석 리핏 알고리즘 개선
+- `core/repeat_algorithms.py`를 추가하고 추천·최적·균등 계산을 버킷별 실제 스텝과 낭비 슬롯 기준으로 재구성했다. `DatasetAnalyzer.calculate_recommend_repeats`도 새 추천 계산으로 위임한다.
+- 추천은 리핏 1 기준 스텝 중앙값의 약 ±15% 범위에서 낭비 슬롯을 줄인다. 최적은 목표 스텝의 0.5~2배 범위에서 낭비 슬롯을 줄이는 절충안으로 변경했다. 균등은 리핏 1 기준 평균 스텝에 가장 가까운 실제 스텝을 선택한다.
+- 이상치 영향을 완화하는 안정형 평균 알고리즘과 UI 버튼을 추가했다. 비어 있지 않은 폴더의 이미지 수에 Tukey 상한 절단 평균을 적용하고 리핏을 기본 1~10으로 제한한다.
+
+#### 데이터셋 분석 결과표 개선
+- 낭비율 오른쪽에 기본비율과 리핏비율 열을 추가했다. 비율은 각각 원본 이미지 수와 리핏 적용 이미지 수의 전체 대비 비중을 뜻하며 CSV 내보내기에도 포함한다.
+- 모든 결과표 헤더를 가운데 정렬하고 주요 열 폭을 줄여 가로 스크롤 부담을 낮췄다. 추천 리핏과 설정 리핏 폭, 세 비율 열 폭은 각각 동일하게 맞췄다.
 
 ### v2.1.0 (2026-10-14)
 

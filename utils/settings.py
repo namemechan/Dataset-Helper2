@@ -20,8 +20,48 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _warn(message: str) -> None:
+    """콘솔 없는(windowed) 빌드에서도 안전하게 경고를 남긴다."""
+    try:
+        sys.stderr.write(message + '\n')
+    except Exception:
+        pass
+
+
+def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
+    """
+    JSON을 임시 파일에 먼저 쓴 뒤 os.replace()로 교체한다.
+    직렬화 실패나 비정상 종료가 있어도 기존 설정 파일은 손상되지 않는다.
+    """
+    payload = json.dumps(data, ensure_ascii=False, indent=indent)  # 디스크 접근 전에 직렬화
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}_', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(payload)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _deep_merge(defaults: dict, override: dict) -> dict:
+    """defaults 위에 override를 재귀적으로 덮어쓴 새 딕셔너리를 반환한다."""
+    merged = dict(defaults)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -87,9 +127,10 @@ def load_app_settings() -> dict[str, Any]:
         return {}
     try:
         with APP_SETTINGS_FILE.open('r', encoding='utf-8') as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, json.JSONDecodeError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_app_settings(settings: dict[str, Any]) -> bool:
@@ -100,12 +141,10 @@ def save_app_settings(settings: dict[str, Any]) -> bool:
         저장 성공 여부
     """
     try:
-        APP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with APP_SETTINGS_FILE.open('w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(APP_SETTINGS_FILE, settings, indent=2)
         return True
-    except (OSError, TypeError) as e:
-        print(f"앱 설정 저장 실패: {e}")
+    except (OSError, TypeError, ValueError) as e:
+        _warn(f"앱 설정 저장 실패: {e}")
         return False
 
 
@@ -118,7 +157,7 @@ def _default_converter_settings() -> dict[str, Any]:
     return {
         'input_settings': {
             'source_folder':      '',
-            'supported_formats':  ['jpg', 'jpeg', 'png', 'gif', 'webp'],
+            'supported_formats':  ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff'],
             'include_subfolders': True,
         },
         'output_settings': {
@@ -141,6 +180,7 @@ def _default_converter_settings() -> dict[str, Any]:
             'resize_enabled':  False,
             'resize_scale':    1.0,
             'optimize':        True,
+            'webp_white_bg':   False,
         },
         'metadata_settings': {
             'preserve_enabled': True,
@@ -176,10 +216,14 @@ def load_converter_settings() -> dict[str, Any]:
         return _default_converter_settings()
     try:
         with CONVERTER_CONFIG_FILE.open('r', encoding='utf-8') as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
-        print(f"변환기 설정 로드 실패 — 기본값 사용: {e}")
+        _warn(f"변환기 설정 로드 실패 — 기본값 사용: {e}")
         return _default_converter_settings()
+    if not isinstance(data, dict):
+        return _default_converter_settings()
+    # 구버전/부분 설정에도 모든 키가 존재하도록 기본값과 병합한다.
+    return _deep_merge(_default_converter_settings(), data)
 
 
 def save_converter_settings(settings: dict[str, Any]) -> bool:
@@ -190,10 +234,8 @@ def save_converter_settings(settings: dict[str, Any]) -> bool:
         저장 성공 여부
     """
     try:
-        CONVERTER_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with CONVERTER_CONFIG_FILE.open('w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=4)
+        _atomic_write_json(CONVERTER_CONFIG_FILE, settings, indent=4)
         return True
-    except (OSError, TypeError) as e:
-        print(f"변환기 설정 저장 실패: {e}")
+    except (OSError, TypeError, ValueError) as e:
+        _warn(f"변환기 설정 저장 실패: {e}")
         return False

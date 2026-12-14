@@ -6,11 +6,11 @@ ui/tabs/rename_tab.py
 
 from __future__ import annotations
 
-from PySide6.QtCore    import Qt, Signal, Slot
+from PySide6.QtCore    import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QGroupBox, QLabel, QLineEdit, QSpinBox,
-    QPushButton, QMessageBox, QSizePolicy,
+    QPushButton, QProgressBar, QMessageBox, QSizePolicy,
 )
 
 from core.rename_processor import RenameProcessor
@@ -24,7 +24,7 @@ from ui.constants import PADDING_DEFAULT, SPACING_DEFAULT, SPACING_SMALL
 # ---------------------------------------------------------------------------
 
 class _RenameWorker(SafeWorker):
-    finished = Signal(int, int, list)   # success, fail, logs
+    result_ready = Signal(int, int, list)   # success, fail, logs
 
     def __init__(self, folder: str, base: str, start: int, digits: int) -> None:
         super().__init__()
@@ -37,11 +37,11 @@ class _RenameWorker(SafeWorker):
         success, fail, logs = RenameProcessor.rename_file_pairs(
             self._folder, self._base, self._start, self._digits,
         )
-        self.finished.emit(success, fail, logs)
+        self.result_ready.emit(success, fail, logs)
 
 
 class _UndoWorker(SafeWorker):
-    finished = Signal(int, int, list)
+    result_ready = Signal(int, int, list)
 
     def __init__(self, folder: str) -> None:
         super().__init__()
@@ -49,7 +49,7 @@ class _UndoWorker(SafeWorker):
 
     def work(self) -> None:
         success, fail, logs = RenameProcessor.undo_rename(self._folder)
-        self.finished.emit(success, fail, logs)
+        self.result_ready.emit(success, fail, logs)
 
 
 # ---------------------------------------------------------------------------
@@ -84,14 +84,17 @@ class RenameTab(QWidget):
 
         self.base_edit = QLineEdit('image')
         self.base_edit.setPlaceholderText('변경할 기본 이름')
+        self.base_edit.setToolTip('변경 후 공통으로 붙일 파일명 접두사입니다. (예: char → char_000001)')
 
         self.start_spin = QSpinBox()
         self.start_spin.setRange(0, 9_999_999)
         self.start_spin.setValue(1)
+        self.start_spin.setToolTip('첫 번째 이미지-텍스트 쌍에 매길 시작 번호입니다.')
 
         self.digits_spin = QSpinBox()
         self.digits_spin.setRange(1, 10)
         self.digits_spin.setValue(6)
+        self.digits_spin.setToolTip('번호 앞을 0으로 채울 총 자릿수입니다. (예: 4 → 0001)')
 
         form.addRow('기본 이름:', self.base_edit)
         form.addRow('시작 번호:', self.start_spin)
@@ -105,11 +108,16 @@ class RenameTab(QWidget):
         self.execute_btn = QPushButton('이름 변경 실행')
         self.execute_btn.setProperty('accent', True)
         self.undo_btn    = QPushButton('실행 취소')
+        self.undo_btn.setToolTip('현재 폴더에서 가장 최근에 실행한 이름 변경을 원래 이름으로 되돌립니다.')
 
         btn_bar.addWidget(self.preview_btn)
         btn_bar.addWidget(self.execute_btn)
         btn_bar.addWidget(self.undo_btn)
-        # ── 로그 ──────────────────────────────────────────────
+        # ── 로그 & 진행 표시 ──────────────────────────────────
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
         self.log_widget = LogWidget(show_controls=False)
         btn_bar.addStretch()
         btn_bar.addWidget(self.log_widget.clear_btn)
@@ -117,6 +125,7 @@ class RenameTab(QWidget):
 
         root.addWidget(settings_group)
         root.addLayout(btn_bar)
+        root.addWidget(self.progress_bar)
         root.addWidget(self.log_widget)
 
     def _connect_signals(self) -> None:
@@ -130,6 +139,10 @@ class RenameTab(QWidget):
 
     def set_folder(self, folder: str) -> None:
         self._folder = folder
+
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(3000)
 
     def get_settings(self) -> dict:
         return {
@@ -167,6 +180,9 @@ class RenameTab(QWidget):
         self.preview_btn.setEnabled(not busy)
         self.execute_btn.setEnabled(not busy)
         self.undo_btn.setEnabled(not busy)
+        self.progress_bar.setRange(0, 0 if busy else 1)
+        if not busy:
+            self.progress_bar.setValue(0)
 
     def _on_preview(self) -> None:
         if not self._check_folder() or not self._check_input():
@@ -181,6 +197,8 @@ class RenameTab(QWidget):
         self.log_widget.append_lines(lines)
 
     def _on_execute(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         if not self._check_folder() or not self._check_input():
             return
         answer = QMessageBox.question(
@@ -197,7 +215,7 @@ class RenameTab(QWidget):
             self.start_spin.value(),
             self.digits_spin.value(),
         )
-        self._worker.finished.connect(self._on_rename_done)
+        self._worker.result_ready.connect(self._on_rename_done)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 
@@ -211,6 +229,8 @@ class RenameTab(QWidget):
                                 f'이름 변경 완료\n성공: {success}개, 실패: {fail}개')
 
     def _on_undo(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         if not self._check_folder():
             return
         answer = QMessageBox.question(self, '확인', '마지막 이름 변경을 취소하시겠습니까?')
@@ -219,7 +239,7 @@ class RenameTab(QWidget):
 
         self._set_busy(True)
         self._worker = _UndoWorker(self._folder)
-        self._worker.finished.connect(self._on_undo_done)
+        self._worker.result_ready.connect(self._on_undo_done)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 

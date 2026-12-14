@@ -23,6 +23,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.dataset_analyzer import DatasetAnalyzer, DatasetSnapshot, BatchMover, format_size_generic
+from core.repeat_algorithms import (
+    calculate_equalize_repeats,
+    calculate_optimal_repeats,
+    calculate_recommend_repeats,
+    calculate_stable_average_repeats,
+)
 from ui.widgets.folder_selector   import FolderSelector
 from ui.widgets.worker_base       import SafeWorker
 from ui.widgets.numeric_tree_item import NumericTreeItem, SORT_KEY_ROLE
@@ -37,7 +43,7 @@ from ui.constants import (
 # ---------------------------------------------------------------------------
 
 class _ScanWorker(SafeWorker):
-    finished = Signal(list)
+    result_ready = Signal(list)
 
     def __init__(self, path: str, recursive: bool, include_empty: bool,
                  include_untagged: bool, num_cores: int,
@@ -56,7 +62,7 @@ class _ScanWorker(SafeWorker):
             self._include_empty, self._include_untagged,
             self._num_cores, self._bucket_settings,
         )
-        self.finished.emit(results)
+        self.result_ready.emit(results)
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +177,8 @@ class _LoadSnapshotDialog(QDialog):
 class _BatchMoveWorker(SafeWorker):
     """백그라운드에서 폴더 일괄 이동/복사를 수행한다."""
 
-    progress = Signal(int, int, str)   # done, total, current_dest_name
-    finished = Signal(list)            # error 메시지 리스트
+    progress     = Signal(int, int, str)   # done, total, current_dest_name
+    result_ready = Signal(list)            # error 메시지 리스트
 
     def __init__(
         self,
@@ -211,18 +217,12 @@ class _BatchMoveWorker(SafeWorker):
 
             self.progress.emit(idx + 1, total, dest_name)
 
-        self.finished.emit(errors)
+        self.result_ready.emit(errors)
 
 
 class _BatchMoveDialog(QDialog):
     """
     데이터셋 폴더를 원하는 위치로 한 번에 이동/복사하는 다이얼로그.
-
-    - 이동 또는 복사 선택
-    - 중복 폴더 처리: 건너뛰기 / 숫자 추가 / 합치기
-    - 리핏 적용 여부: 테이블에 설정된 리핏값을 폴더명 앞에 "{repeat}_" 형태로 붙임
-    - 실행 전 확인 팝업 (총 폴더 수 / 총 용량 표시)
-    - 실행은 백그라운드 스레드에서 수행되어 다이얼로그가 멈추지 않는다.
     """
 
     def __init__(self, results: list[dict], parent: QWidget | None = None) -> None:
@@ -233,6 +233,7 @@ class _BatchMoveDialog(QDialog):
 
         self._results = results
         self._worker: _BatchMoveWorker | None = None
+        self._folder_stats: dict[str, tuple[int, int]] = {}
 
         self._build_ui()
         self._refresh_preview()
@@ -276,7 +277,7 @@ class _BatchMoveDialog(QDialog):
         dup_row = QHBoxLayout()
         dup_row.addWidget(QLabel('중복 폴더명:'))
         self.dup_skip_rb   = QRadioButton('건너뛰기')
-        self.dup_number_rb = QRadioButton('숫자 추가 (폴더명|N)')
+        self.dup_number_rb = QRadioButton('숫자 추가 (폴더명_N)')
         self.dup_merge_rb  = QRadioButton('합치기')
         self.dup_number_rb.setChecked(True)
         self._dup_grp = QButtonGroup(self)
@@ -352,25 +353,55 @@ class _BatchMoveDialog(QDialog):
         if d:
             self.dest_edit.setText(d)
 
+    def _ensure_stats(self, path: str) -> tuple[int, int]:
+        if path not in self._folder_stats:
+            n_files = BatchMover.count_files(path)
+            n_bytes = BatchMover.folder_size(path)
+            self._folder_stats[path] = (n_files, n_bytes)
+        return self._folder_stats[path]
+
     def _refresh_preview(self) -> None:
-        self.preview_tree.clear()
-        for r in self._results:
-            src_name  = r['folder_name']
-            dest_name = self._dest_name(src_name, r.get('repeat', 1))
-            path      = r['folder_path']
-            try:
-                n_files = str(BatchMover.count_files(path))
-                sz      = format_size_generic(BatchMover.folder_size(path))
-            except Exception:
-                n_files = '?'
-                sz      = '?'
-            QTreeWidgetItem(self.preview_tree, [src_name, dest_name, n_files, sz])
+        self.preview_tree.setUpdatesEnabled(False)
+        try:
+            self.preview_tree.clear()
+            for r in self._results:
+                src_name  = r['folder_name']
+                dest_name = self._dest_name(src_name, r.get('repeat', 1))
+                path      = r['folder_path']
+                try:
+                    cnt, sz_bytes = self._ensure_stats(path)
+                    n_files = str(cnt)
+                    sz      = format_size_generic(sz_bytes)
+                except Exception:
+                    n_files = '?'
+                    sz      = '?'
+                QTreeWidgetItem(self.preview_tree, [src_name, dest_name, n_files, sz])
+        finally:
+            self.preview_tree.setUpdatesEnabled(True)
 
     # ------------------------------------------------------------------
     # 실행
     # ------------------------------------------------------------------
 
+    def _is_busy(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def reject(self) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, '알림', '작업이 진행 중입니다. 완료 후 닫아주세요.')
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, '알림', '작업이 진행 중입니다. 완료 후 닫아주세요.')
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _on_confirm_and_run(self) -> None:
+        if self._is_busy():
+            return
         dest = self.dest_edit.text().strip()
         if not dest:
             QMessageBox.warning(self, '경고', '목적지 폴더를 선택해주세요.')
@@ -390,7 +421,7 @@ class _BatchMoveDialog(QDialog):
         total_bytes   = 0
         for r in self._results:
             try:
-                total_bytes += BatchMover.folder_size(r['folder_path'])
+                total_bytes += self._ensure_stats(r['folder_path'])[1]
             except Exception:
                 pass
 
@@ -411,6 +442,7 @@ class _BatchMoveDialog(QDialog):
             return
 
         self.run_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
         self.status_lbl.setText('처리 중...')
 
         self._worker = _BatchMoveWorker(
@@ -419,7 +451,7 @@ class _BatchMoveDialog(QDialog):
             self.apply_repeat_chk.isChecked(),
         )
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
+        self._worker.result_ready.connect(self._on_finished)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 
@@ -433,6 +465,7 @@ class _BatchMoveDialog(QDialog):
     def _on_worker_error(self, traceback_text: str) -> None:
         """일괄이동 워커에서 예상치 못한 예외가 발생했을 때의 안전망."""
         self.run_btn.setEnabled(True)
+        self.close_btn.setEnabled(True)
         self.status_lbl.setText('오류 발생')
         QMessageBox.critical(
             self, '예상치 못한 오류',
@@ -442,6 +475,7 @@ class _BatchMoveDialog(QDialog):
     @Slot(list)
     def _on_finished(self, errors: list) -> None:
         self.run_btn.setEnabled(True)
+        self.close_btn.setEnabled(True)
         self.progress_bar.setValue(self.progress_bar.maximum())
 
         if errors:
@@ -801,10 +835,11 @@ class AnalyzerTab(QWidget):
     """데이터셋 분석 탭."""
 
     _COLS     = ('folder', 'count', 'buckets', 'recommend', 'repeat',
-                 'total_ops', 'steps', 'waste')
+                 'total_ops', 'steps', 'waste', 'base_ratio', 'repeat_ratio')
     _COL_HDRS = ('폴더 이름', '원본 수', '버킷(종류)', '추천 리핏',
-                 '설정 리핏', '처리량(이론/실제)', '스텝(이론/실제)', '낭비율')
-    _COL_W    = (180, 70, 260, 80, 80, 150, 150, 80)
+                 '설정 리핏', '처리량(이론/실제)', '스텝(이론/실제)', '낭비율',
+                 '기본비율', '리핏비율')
+    _COL_W    = (165, 65, 220, 65, 65, 125, 125, 72, 72, 72)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -894,18 +929,27 @@ class AnalyzerTab(QWidget):
 
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.VLine)
 
-        self.all_repeat_btn   = QPushButton('리핏 일괄 설정')
-        self.rec_repeat_btn   = QPushButton('추천 리핏 설정')
-        self.opt_repeat_btn   = QPushButton('최적 리핏 설정')
-        self.avg_repeat_btn   = QPushButton('균등 리핏 설정')
+        self.all_repeat_btn        = QPushButton('리핏 일괄 설정')
+        self.rec_repeat_btn        = QPushButton('추천 리핏 설정')
+        self.opt_repeat_btn        = QPushButton('최적 리핏 설정')
+        self.avg_repeat_btn        = QPushButton('균등 리핏 설정')
+        self.geomean_repeat_btn    = QPushButton('기하평균 설정')
+        self.stable_avg_repeat_btn = QPushButton('안정형 평균 설정')
+        self.rec_repeat_btn.setToolTip('리핏 1 기준 스텝 중앙값의 ±15% 안에서 낭비 슬롯을 줄입니다.')
+        self.opt_repeat_btn.setToolTip('목표 스텝의 0.5~2배 범위에서 낭비 슬롯을 줄입니다. 스텝 균형과 낭비를 절충합니다.')
+        self.avg_repeat_btn.setToolTip('폴더별 스텝을 산술평균에 최대한 가깝게 맞춥니다.')
+        self.geomean_repeat_btn.setToolTip('이상치 영향을 줄인 기하평균 스텝에 맞춥니다.')
+        self.stable_avg_repeat_btn.setToolTip('이상치 영향을 줄인 이미지 수 평균을 목표로 리핏을 1~10 범위에서 맞춥니다.')
         for w in (self.all_repeat_btn, self.rec_repeat_btn,
-                  self.opt_repeat_btn, self.avg_repeat_btn):
+                  self.opt_repeat_btn, self.avg_repeat_btn,
+                  self.geomean_repeat_btn, self.stable_avg_repeat_btn):
             w.setEnabled(False)
 
         for w in (self.search_btn, self.analyze_btn, self.export_btn,
                   self.mismatch_btn, sep,
                   self.all_repeat_btn, self.rec_repeat_btn,
-                  self.opt_repeat_btn, self.avg_repeat_btn):
+                  self.opt_repeat_btn, self.avg_repeat_btn,
+                  self.geomean_repeat_btn, self.stable_avg_repeat_btn):
             btn_bar.addWidget(w)
         btn_bar.addStretch()
         root.addLayout(btn_bar)
@@ -926,6 +970,9 @@ class AnalyzerTab(QWidget):
         # ── 결과 테이블 ───────────────────────────────────────
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(list(self._COL_HDRS))
+        self.tree.header().setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        for i in range(len(self._COL_HDRS)):
+            self.tree.headerItem().setTextAlignment(i, Qt.AlignmentFlag.AlignCenter)
         self.tree.setAlternatingRowColors(True)
         self.tree.setSortingEnabled(True)
         for i, w in enumerate(self._COL_W):
@@ -950,6 +997,8 @@ class AnalyzerTab(QWidget):
         self.rec_repeat_btn.clicked.connect(self._on_rec_repeat)
         self.opt_repeat_btn.clicked.connect(self._on_opt_repeat)
         self.avg_repeat_btn.clicked.connect(self._on_avg_repeat)
+        self.geomean_repeat_btn.clicked.connect(self._on_geomean_repeat)
+        self.stable_avg_repeat_btn.clicked.connect(self._on_stable_avg_repeat)
         self.snapshot_btn.clicked.connect(self._on_snapshot)
         self.batch_move_btn.clicked.connect(self._on_batch_move)
         self.tree.itemDoubleClicked.connect(self._on_double_click)
@@ -966,6 +1015,10 @@ class AnalyzerTab(QWidget):
 
     def set_num_cores(self, n: int) -> None:
         self._num_cores = n
+
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(3000)
 
     def get_settings(self) -> dict:
         return {
@@ -1030,7 +1083,8 @@ class AnalyzerTab(QWidget):
     def _set_results_ready(self, ready: bool) -> None:
         for w in (self.analyze_btn, self.export_btn,
                   self.all_repeat_btn, self.rec_repeat_btn,
-                  self.opt_repeat_btn, self.avg_repeat_btn):
+                  self.opt_repeat_btn, self.avg_repeat_btn,
+                  self.geomean_repeat_btn, self.stable_avg_repeat_btn):
             w.setEnabled(ready)
 
     def _recalculate(self, r: dict) -> None:
@@ -1045,48 +1099,59 @@ class AnalyzerTab(QWidget):
     def _update_recommend(self) -> None:
         if not self._results:
             return
-        recs = DatasetAnalyzer.calculate_recommend_repeats(self._results, self._batch_total())
+        recs = calculate_recommend_repeats(self._results, self._batch_total())
         for r, rec in zip(self._results, recs):
             r['recommend'] = rec
             self._recalculate(r)
 
     def _populate_table(self) -> None:
+        self.tree.setUpdatesEnabled(False)
         self.tree.setSortingEnabled(False)
-        self.tree.clear()
-        bt = self._batch_total()
-        for r in self._results:
-            marker    = '▲' if r['count'] >= self._avg_data else '▼'
-            count_str = f"{marker} {r['count']}개"
-            b_types   = len(r['buckets'])
-            b_str     = f"[{b_types}종] " + ', '.join(
-                f"{k}:{v}" for k, v in sorted(r['buckets'].items())
-            )
-            theo_ops  = r['count'] * r['repeat']
-            act_ops   = r['steps'] * bt
-            item = NumericTreeItem([
-                r['folder_name'],
-                count_str,
-                b_str,
-                str(r.get('recommend', 1)),
-                str(r['repeat']),
-                f"{theo_ops} / {act_ops}",
-                f"{r['theoretical_steps']:.1f} / {r['steps']}",
-                f"{r['waste_rate']:.2f}%",
-            ])
-            item.setData(0, Qt.ItemDataRole.UserRole, r['folder_path'])
+        try:
+            self.tree.clear()
+            bt = self._batch_total()
+            total_data = sum(r['count'] for r in self._results)
+            total_repeated_data = sum(r['count'] * r['repeat'] for r in self._results)
+            for r in self._results:
+                marker    = '▲' if r['count'] >= self._avg_data else '▼'
+                count_str = f"{marker} {r['count']}개"
+                b_types   = len(r['buckets'])
+                b_str     = f"[{b_types}종] " + ', '.join(
+                    f"{k}:{v}" for k, v in sorted(r['buckets'].items())
+                )
+                theo_ops  = r['count'] * r['repeat']
+                act_ops   = r['steps'] * bt
+                base_ratio = (r['count'] / total_data * 100) if total_data else 0.0
+                repeat_ratio = (theo_ops / total_repeated_data * 100) if total_repeated_data else 0.0
+                item = NumericTreeItem([
+                    r['folder_name'],
+                    count_str,
+                    b_str,
+                    str(r.get('recommend', 1)),
+                    str(r['repeat']),
+                    f"{theo_ops} / {act_ops}",
+                    f"{r['theoretical_steps']:.1f} / {r['steps']}",
+                    f"{r['waste_rate']:.2f}%",
+                    f"{base_ratio:.2f}%",
+                    f"{repeat_ratio:.2f}%",
+                ])
+                item.setData(0, Qt.ItemDataRole.UserRole, r['folder_path'])
 
-            # 숫자 의미를 갖는 컬럼에 정렬 키를 별도 저장한다.
-            # (컬럼 0 '폴더 이름'은 텍스트 정렬이 자연스러우므로 키를 주지 않는다.)
-            item.setData(1, SORT_KEY_ROLE, float(r['count']))
-            item.setData(2, SORT_KEY_ROLE, float(b_types))
-            item.setData(3, SORT_KEY_ROLE, float(r.get('recommend', 1)))
-            item.setData(4, SORT_KEY_ROLE, float(r['repeat']))
-            item.setData(5, SORT_KEY_ROLE, float(act_ops))
-            item.setData(6, SORT_KEY_ROLE, float(r['steps']))
-            item.setData(7, SORT_KEY_ROLE, float(r['waste_rate']))
+                # 숫자 의미를 갖는 컬럼에 정렬 키를 별도 저장한다.
+                item.setData(1, SORT_KEY_ROLE, float(r['count']))
+                item.setData(2, SORT_KEY_ROLE, float(b_types))
+                item.setData(3, SORT_KEY_ROLE, float(r.get('recommend', 1)))
+                item.setData(4, SORT_KEY_ROLE, float(r['repeat']))
+                item.setData(5, SORT_KEY_ROLE, float(act_ops))
+                item.setData(6, SORT_KEY_ROLE, float(r['steps']))
+                item.setData(7, SORT_KEY_ROLE, float(r['waste_rate']))
+                item.setData(8, SORT_KEY_ROLE, base_ratio)
+                item.setData(9, SORT_KEY_ROLE, repeat_ratio)
 
-            self.tree.addTopLevelItem(item)
-        self.tree.setSortingEnabled(True)
+                self.tree.addTopLevelItem(item)
+        finally:
+            self.tree.setSortingEnabled(True)
+            self.tree.setUpdatesEnabled(True)
 
     def _refresh_summary(self) -> None:
         if not self._results:
@@ -1113,6 +1178,10 @@ class AnalyzerTab(QWidget):
         avg_waste = (total_waste_slots / total_slots * 100) if total_slots else 0.0
         total_mismatches = sum(len(r.get('mismatches', [])) for r in self._results)
         mis_txt = f'⚠ 비율 미스매치 감지: {total_mismatches}건\n' if total_mismatches else ''
+        pooled_line = ''
+        if total_folders > 1:
+            _, pooled_rate, pooled_steps = DatasetAnalyzer.calculate_pooled_waste(self._results, bt)
+            pooled_line = f'\n통합 버킷 기준(kohya-ss): {pooled_steps}스텝 / 낭비율 {pooled_rate:.2f}%'
         self.summary_lbl.setText(
             f'{mis_txt}'
             f'최종 배치: {bt} | 총 폴더: {total_folders}개 | '
@@ -1122,6 +1191,7 @@ class AnalyzerTab(QWidget):
             f'예상 스텝 (1에포크): {total_steps_ep} | '
             f'예상 총 스텝 ({epochs}에포크): {total_steps_ep * epochs} | '
             f'평균 낭비율: {avg_waste:.2f}%'
+            f'{pooled_line}'
         )
 
     # ------------------------------------------------------------------
@@ -1129,12 +1199,16 @@ class AnalyzerTab(QWidget):
     # ------------------------------------------------------------------
 
     def _on_search(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         folder = self._active_folder()
         if not folder or not os.path.exists(folder):
             QMessageBox.warning(self, '경고', '올바른 경로를 선택해주세요.')
             return
         self._set_busy(True)
         self._set_results_ready(False)
+        self.mismatch_btn.setEnabled(False)
+        self.batch_move_btn.setEnabled(False)
         self._worker = _ScanWorker(
             folder,
             self.recursive_chk.isChecked(),
@@ -1143,7 +1217,7 @@ class AnalyzerTab(QWidget):
             self._num_cores,
             self._bucket_settings(),
         )
-        self._worker.finished.connect(self._on_scan_done)
+        self._worker.result_ready.connect(self._on_scan_done)
         self._worker.error.connect(self._on_scan_error)
         self._worker.start()
 
@@ -1168,6 +1242,10 @@ class AnalyzerTab(QWidget):
     def _on_scan_error(self, traceback_text: str) -> None:
         """폴더 스캔 워커에서 예상치 못한 예외가 발생했을 때의 안전망."""
         self._set_busy(False)
+        has_res = bool(self._results)
+        self._set_results_ready(has_res)
+        self.mismatch_btn.setEnabled(any(r.get('mismatches') for r in self._results))
+        self.batch_move_btn.setEnabled(has_res)
         QMessageBox.critical(
             self, '예상치 못한 오류',
             f'폴더 스캔 중 오류가 발생했습니다.\n\n{traceback_text[-1500:]}',
@@ -1181,34 +1259,17 @@ class AnalyzerTab(QWidget):
         b_steps  = bs['bucket_steps'] if bs else 64
         b_min    = bs['bucket_min']   if bs else 256
         b_max    = bs['bucket_max']   if bs else 2048
-        bt       = self._batch_total()
 
-        bucket_list = DatasetAnalyzer.make_buckets(b_target, b_min, b_max, b_steps)
-        bucket_ars  = [bw / bh for bw, bh in bucket_list]
         total_data  = sum(r['count'] for r in self._results)
         self._avg_data = total_data / len(self._results) if self._results else 0.0
 
         for r in self._results:
             if r.get('image_dims'):
-                r['buckets']    = DatasetAnalyzer.rebucketize(
+                r['buckets'], r['mismatches'] = DatasetAnalyzer.rebucketize_with_mismatches(
                     r['image_dims'], b_steps, b_min, b_max, b_target,
+                    folder_path=r['folder_path'],
+                    image_names=r.get('image_names'),
                 )
-                r['mismatches'] = []
-                for w, h in r['image_dims']:
-                    orig_ar  = w / h
-                    diffs    = [abs(orig_ar - b) for b in bucket_ars]
-                    best_idx = diffs.index(min(diffs))
-                    b_ar     = bucket_ars[best_idx]
-                    bw, bh   = bucket_list[best_idx]
-                    if abs(orig_ar - b_ar) / b_ar > 0.3:
-                        r['mismatches'].append({
-                            'file_name':  '(계산 갱신됨)',
-                            'resolution': f"{w}x{h}",
-                            'orig_ar':    round(orig_ar, 3),
-                            'bucket_ar':  round(b_ar, 3),
-                            'bucket_res': f"{bw}x{bh}",
-                            'folder_path': r['folder_path'],
-                        })
             self._recalculate(r)
 
         self._update_recommend()
@@ -1246,15 +1307,24 @@ class AnalyzerTab(QWidget):
                 w.writerow([])
                 w.writerow(['폴더 이름','원본 수','추천 리핏','설정 리핏',
                              '처리량(이론)','처리량(실제)','이론 스텝','스텝(실제)',
-                             '낭비율(%)','버킷 종류 수','버킷 분포','폴더 경로'])
+                             '낭비율(%)','기본비율(%)','리핏비율(%)',
+                             '버킷 종류 수','버킷 분포','폴더 경로'])
+                total_data = sum(r['count'] for r in self._results)
+                total_repeated_data = sum(r['count'] * r['repeat'] for r in self._results)
                 for r in self._results:
                     bdet = ', '.join(f"{k}:{v}" for k, v in sorted(r['buckets'].items()))
+                    base_ratio = (r['count'] / total_data * 100) if total_data else 0.0
+                    repeat_ratio = (
+                        r['count'] * r['repeat'] / total_repeated_data * 100
+                        if total_repeated_data else 0.0
+                    )
                     w.writerow([
                         r['folder_name'], r['count'],
                         r.get('recommend', 1), r['repeat'],
                         r['count'] * r['repeat'], r['steps'] * bt,
                         r['theoretical_steps'], r['steps'],
-                        f"{r['waste_rate']:.2f}", len(r['buckets']), bdet,
+                        f"{r['waste_rate']:.2f}", f"{base_ratio:.2f}",
+                        f"{repeat_ratio:.2f}", len(r['buckets']), bdet,
                         r['folder_path'],
                     ])
             QMessageBox.information(self, '완료', f'저장 완료:\n{path}')
@@ -1270,7 +1340,7 @@ class AnalyzerTab(QWidget):
         dlg.setWindowTitle(f'버킷 비율 미스매치 ({len(mismatches)}건)')
         dlg.resize(900, 400)
         lay = QVBoxLayout(dlg)
-        lbl = QLabel(f'총 {len(mismatches)}개 이미지가 배정된 버킷과 비율 차이가 큽니다. (30% 초과)')
+        lbl = QLabel(f'총 {len(mismatches)}개 이미지가 배정된 버킷과 비율이 1.3배 초과로 차이납니다.')
         lbl.setStyleSheet(f"color: {current_colors()['error']};")
         lay.addWidget(lbl)
         tree = QTreeWidget()
@@ -1313,45 +1383,37 @@ class AnalyzerTab(QWidget):
 
     def _on_rec_repeat(self) -> None:
         if not self._results: return
-        for r in self._results:
-            r['repeat'] = r.get('recommend', 1)
+        repeats = calculate_recommend_repeats(self._results, self._batch_total())
+        self._apply_repeat_values(repeats)
+
+    def _apply_repeat_values(self, repeats: list[int]) -> None:
+        for r, repeat in zip(self._results, repeats):
+            r['repeat'] = repeat
             self._recalculate(r)
         self._populate_table()
         self._update_summary_label()
 
     def _on_opt_repeat(self) -> None:
         if not self._results: return
-        bt = self._batch_total()
-        for r in self._results:
-            r['repeat'] = bt if r['count'] < self._avg_data else r.get('recommend', 1)
-            self._recalculate(r)
-        self._populate_table()
-        self._update_summary_label()
+        repeats = calculate_optimal_repeats(self._results, self._batch_total())
+        self._apply_repeat_values(repeats)
 
     def _on_avg_repeat(self) -> None:
         if not self._results: return
-        bt = self._batch_total()
-        base_steps = [DatasetAnalyzer.calculate_waste(r['buckets'], 1, bt)[2] for r in self._results]
-        avg_step = sum(base_steps) / len(base_steps) if base_steps else 1
-        for r, bs in zip(self._results, base_steps):
-            if r['count'] > 0:
-                ideal = (avg_step * bt) / r['count']
-                base_r = max(1, round(ideal))
-                candidates = sorted({max(1, base_r - 1), base_r, base_r + 1, base_r + 2})
-                best_r, min_score = base_r, float('inf')
-                for cand in candidates:
-                    _, wr, steps = DatasetAnalyzer.calculate_waste(r['buckets'], cand, bt)
-                    score = abs(steps - avg_step) + (wr / 100) * 0.5
-                    if score < min_score:
-                        min_score, best_r = score, cand
-                    elif abs(score - min_score) < 1e-7 and best_r % 2 != 0 and cand % 2 == 0:
-                        best_r = cand
-                r['repeat'] = best_r
-            else:
-                r['repeat'] = 1
-            self._recalculate(r)
-        self._populate_table()
-        self._update_summary_label()
+        repeats = calculate_equalize_repeats(self._results, self._batch_total())
+        self._apply_repeat_values(repeats)
+
+    def _on_geomean_repeat(self) -> None:
+        if not self._results: return
+        repeats = calculate_equalize_repeats(
+            self._results, self._batch_total(), target_mode='geomean',
+        )
+        self._apply_repeat_values(repeats)
+
+    def _on_stable_avg_repeat(self) -> None:
+        if not self._results: return
+        repeats = calculate_stable_average_repeats(self._results)
+        self._apply_repeat_values(repeats)
 
     def _on_double_click(self, item: QTreeWidgetItem, col: int) -> None:
         if col != 4: return   # '설정 리핏' 컬럼만 편집

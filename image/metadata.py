@@ -12,10 +12,12 @@ image/metadata.py
 
 from __future__ import annotations
 
+import copy
 import gzip
 import struct
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import piexif
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
@@ -27,7 +29,7 @@ from utils.logger import logger
 # 스테가노그래피 — 시그니처 정의
 # ---------------------------------------------------------------------------
 
-#: 지원하는 stealth 시그니처 → 모드/압축 여부 매핑
+#: 지원하는 stealth 시그니처 → 모드/압축 여부 매핑 (표준 15바이트 ASCII)
 STEALTH_SIGNATURES: dict[str, dict] = {
     'stealth_pnginfo': {'mode': 'alpha', 'compressed': False},
     'stealth_pngcomp': {'mode': 'alpha', 'compressed': True},
@@ -35,9 +37,20 @@ STEALTH_SIGNATURES: dict[str, dict] = {
     'stealth_rgbcomp': {'mode': 'rgb',   'compressed': True},
 }
 
+_MODE_SIG_BYTES: dict[str, dict[bytes, str]] = {
+    'alpha': {
+        b'stealth_pnginfo': 'stealth_pnginfo',
+        b'stealth_pngcomp': 'stealth_pngcomp',
+    },
+    'rgb': {
+        b'stealth_rgbinfo': 'stealth_rgbinfo',
+        b'stealth_rgbcomp': 'stealth_rgbcomp',
+    },
+}
+
 
 # ---------------------------------------------------------------------------
-# 스테가노그래피 — 내부 헬퍼
+# 스테가노그래피 — 내부 헬퍼 (NumPy 벡터화 + 표준/레거시 호환)
 # ---------------------------------------------------------------------------
 
 def _compress(data: str) -> bytes:
@@ -48,19 +61,110 @@ def _decompress(data: bytes) -> str:
     return gzip.decompress(data).decode('utf-8')
 
 
-def _prepare_embed_bits(data: str, signature: str) -> str:
-    """임베딩할 데이터를 바이너리 문자열로 변환한다."""
+def _prepare_embed_bits(data: str, signature: str) -> np.ndarray:
+    """임베딩할 표준 stealth 페이로드(15B 시그니처 + 32비트 길이 + 데이터)를 비트 배열로 변환한다."""
     is_compressed = STEALTH_SIGNATURES[signature]['compressed']
     payload = _compress(data) if is_compressed else data.encode('utf-8')
+    sig_bytes = signature.encode('ascii')  # 정확히 15바이트 (표준 규격, NUL 패딩 없음)
+    len_bytes = struct.pack('>I', len(payload) * 8)
+    raw_bytes = sig_bytes + len_bytes + payload
+    return np.unpackbits(np.frombuffer(raw_bytes, dtype=np.uint8))
 
-    # 시그니처를 16바이트로 패딩
-    sig_bytes = signature.encode('utf-8').ljust(16, b'\x00')
 
-    binary_sig     = ''.join(format(b, '08b') for b in sig_bytes)
-    binary_payload = ''.join(format(b, '08b') for b in payload)
-    binary_len     = format(len(binary_payload), '032b')
+def _flat_lsb_stream(
+    arr: np.ndarray,
+    mode: str,
+    col_major: bool,
+    max_bits: Optional[int] = None,
+) -> np.ndarray:
+    """
+    이미지 배열에서 (alpha 또는 rgb) LSB 스트림(uint8 0/1)을 추출한다.
+    max_bits가 지정되면 필요한 앞부분 픽셀만 슬라이싱해 비스테가노 이미지를 즉시 판별한다.
+    """
+    height, width = arr.shape[:2]
+    if col_major:
+        if mode == 'alpha':
+            if max_bits is not None:
+                cols = min(width, (max_bits + height - 1) // height)
+                sub = arr[:, :cols, 3].T
+            else:
+                sub = arr[:, :, 3].T
+            return (sub.reshape(-1) & 1)
+        else:
+            if max_bits is not None:
+                cols = min(width, (max_bits + height * 3 - 1) // (height * 3))
+                sub = arr[:, :cols, :3].transpose(1, 0, 2)
+            else:
+                sub = arr[:, :, :3].transpose(1, 0, 2)
+            return (sub.reshape(-1) & 1)
+    else:
+        if mode == 'alpha':
+            if max_bits is not None:
+                rows = min(height, (max_bits + width - 1) // width)
+                sub = arr[:rows, :, 3]
+            else:
+                sub = arr[:, :, 3]
+            return (sub.reshape(-1) & 1)
+        else:
+            if max_bits is not None:
+                rows = min(height, (max_bits + width * 3 - 1) // (width * 3))
+                sub = arr[:rows, :, :3]
+            else:
+                sub = arr[:, :, :3]
+            return (sub.reshape(-1) & 1)
 
-    return binary_sig + binary_len + binary_payload
+
+def _extract_stealth_layout(
+    arr: np.ndarray,
+    mode: str,
+    col_major: bool,
+    sig_len: int,
+) -> Optional[dict]:
+    """지정된 픽셀 순회/시그니처 길이 레이아웃으로 stealth_pnginfo 추출을 시도한다."""
+    height, width = arr.shape[:2]
+    total_bits = height * width * (1 if mode == 'alpha' else 3)
+    header_bits = (sig_len + 4) * 8
+    if total_bits < header_bits:
+        return None
+
+    head = _flat_lsb_stream(arr, mode, col_major, max_bits=header_bits)
+    if head.size < header_bits:
+        return None
+
+    header_bytes = np.packbits(head[:header_bits]).tobytes()
+    sig_raw = header_bytes[:sig_len]
+    sig_key = sig_raw if sig_len == 15 else sig_raw.rstrip(b'\x00')
+    sig = _MODE_SIG_BYTES[mode].get(sig_key)
+    if sig is None:
+        return None
+
+    bit_len = struct.unpack('>I', header_bytes[sig_len:sig_len + 4])[0]
+    remaining_bits = total_bits - header_bits
+    if bit_len <= 0 or bit_len > remaining_bits or (bit_len % 8) != 0:
+        return None
+
+    need_bits = header_bits + bit_len
+    stream = _flat_lsb_stream(arr, mode, col_major, max_bits=need_bits)
+    if stream.size < need_bits:
+        return None
+
+    payload_bytes = np.packbits(stream[header_bits:need_bits]).tobytes()
+    is_compressed = STEALTH_SIGNATURES[sig]['compressed']
+    try:
+        data_str = (
+            _decompress(payload_bytes)
+            if is_compressed
+            else payload_bytes.decode('utf-8', errors='strict')
+        )
+    except Exception:
+        return None
+
+    return {
+        'signature':  sig,
+        'mode':       mode,
+        'compressed': is_compressed,
+        'data':       data_str,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -74,146 +178,69 @@ def embed_stealth_pnginfo(
     compressed: bool = True,
 ) -> Image.Image:
     """
-    LSB 스테가노그래피로 이미지에 데이터를 숨긴다.
-
-    Args:
-        image:      원본 PIL 이미지
-        data:       숨길 문자열
-        mode:       'alpha' (RGBA 알파 채널) | 'rgb' (RGB 최하위 비트)
-        compressed: True 이면 gzip 압축 후 임베딩
-
-    Returns:
-        데이터가 삽입된 PIL 이미지
+    표준 NovelAI / sd-webui-stealth-pnginfo 규격(열 우선, 15바이트 시그니처)으로
+    LSB 스테가노그래피 데이터를 삽입한 새 PIL 이미지를 반환한다.
     """
+    if mode not in ('alpha', 'rgb'):
+        raise ValueError(f"Unsupported stealth mode: {mode}")
+
     if mode == 'alpha' and image.mode != 'RGBA':
-        image = image.convert('RGBA')
+        work_img = image.convert('RGBA')
     elif mode == 'rgb' and image.mode not in ('RGB', 'RGBA'):
-        image = image.convert('RGB')
+        work_img = image.convert('RGB')
+    else:
+        work_img = image
+
+    arr = np.array(work_img, dtype=np.uint8, copy=True)
+    height, width = arr.shape[:2]
+    capacity = height * width * (1 if mode == 'alpha' else 3)
 
     sig = f"stealth_{'png' if mode == 'alpha' else 'rgb'}{'comp' if compressed else 'info'}"
     bits = _prepare_embed_bits(data, sig)
+    n_bits = int(bits.size)
+    if n_bits > capacity:
+        raise ValueError(
+            f"Stealth payload ({n_bits} bits) exceeds image capacity ({capacity} bits)"
+        )
 
-    pixels = image.load()
-    width, height = image.size
-    idx = 0
+    if mode == 'alpha':
+        alpha_t = np.ascontiguousarray(arr[:, :, 3].T)
+        flat = alpha_t.reshape(-1)
+        flat[:n_bits] = (flat[:n_bits] & 0xFE) | bits
+        arr[:, :, 3] = alpha_t.T
+    else:
+        rgb_t = np.ascontiguousarray(arr[:, :, :3].transpose(1, 0, 2))
+        flat = rgb_t.reshape(-1)
+        flat[:n_bits] = (flat[:n_bits] & 0xFE) | bits
+        arr[:, :, :3] = rgb_t.transpose(1, 0, 2)
 
-    for y in range(height):
-        for x in range(width):
-            if idx >= len(bits):
-                return image
-            pixel = list(pixels[x, y])
-            if mode == 'alpha':
-                pixel[3] = (pixel[3] & ~1) | int(bits[idx])
-                idx += 1
-            else:
-                for i in range(3):
-                    if idx < len(bits):
-                        pixel[i] = (pixel[i] & ~1) | int(bits[idx])
-                        idx += 1
-            pixels[x, y] = tuple(pixel)
-
-    return image
+    return Image.fromarray(arr, mode=work_img.mode)
 
 
 def extract_stealth_pnginfo(image: Image.Image) -> Optional[dict]:
     """
     이미지에서 LSB 스테가노그래피 데이터를 추출한다.
-
-    Returns:
-        추출 성공 시 {'signature', 'mode', 'compressed', 'data'} 딕셔너리,
-        데이터가 없거나 실패 시 None.
+    표준 규격(열 우선, 15B 시그니처)을 우선 검사하고, 실패 시 레거시 규격(행 우선, 16B)으로 폴백한다.
     """
     if image.mode not in ('RGB', 'RGBA'):
         return None
 
-    width, height = image.size
-    pixels = image.load()
+    arr = np.asarray(image, dtype=np.uint8)
+    modes = ('alpha', 'rgb') if image.mode == 'RGBA' else ('rgb',)
 
-    def _bit_gen(mode: str):
-        if mode == 'alpha':
-            for y in range(height):
-                for x in range(width):
-                    yield pixels[x, y][3] & 1
-        else:
-            for y in range(height):
-                for x in range(width):
-                    p = pixels[x, y]
-                    for i in range(3):
-                        yield p[i] & 1
+    # 1. 표준 규격 (열 우선, 15바이트 시그니처)
+    for m in modes:
+        res = _extract_stealth_layout(arr, m, col_major=True, sig_len=15)
+        if res is not None:
+            return res
 
-    def _read_bytes(gen, n: int) -> bytearray:
-        buf = bytearray()
-        for _ in range(n):
-            byte = 0
-            for i in range(8):
-                try:
-                    byte = (byte << 1) | next(gen)
-                except StopIteration:
-                    return buf
-            buf.append(byte)
-        return buf
+    # 2. 레거시 폴백 (행 우선, 16바이트 NUL-패딩 시그니처)
+    for m in modes:
+        res = _extract_stealth_layout(arr, m, col_major=False, sig_len=16)
+        if res is not None:
+            return res
 
-    def _try(mode: str) -> Optional[dict]:
-        gen      = _bit_gen(mode)
-        sig_raw  = _read_bytes(gen, 16)
-        try:
-            sig = sig_raw.decode('utf-8', errors='ignore').rstrip('\x00')
-        except Exception:
-            return None
-        if sig not in STEALTH_SIGNATURES:
-            return None
-        if STEALTH_SIGNATURES[sig]['mode'] != mode:
-            return None
-        return _finish_extraction(gen, sig)
-
-    # 알파 채널 우선 시도
-    if image.mode == 'RGBA':
-        result = _try('alpha')
-        if result:
-            return result
-
-    return _try('rgb')
-
-
-def _finish_extraction(bit_gen, signature: str) -> dict:
-    """시그니처 이후 길이와 데이터를 읽어 딕셔너리로 반환한다."""
-    # 32비트 길이 읽기
-    length = 0
-    for _ in range(32):
-        try:
-            length = (length << 1) | next(bit_gen)
-        except StopIteration:
-            break
-
-    # 데이터 비트 읽기
-    data_bits: list[int] = []
-    for _ in range(length):
-        try:
-            data_bits.append(next(bit_gen))
-        except StopIteration:
-            break
-
-    # 비트 → 바이트
-    data_bytes = bytearray()
-    for i in range(0, len(data_bits), 8):
-        byte = 0
-        for j in range(8):
-            if i + j < len(data_bits):
-                byte = (byte << 1) | data_bits[i + j]
-        data_bytes.append(byte)
-
-    is_compressed = STEALTH_SIGNATURES[signature]['compressed']
-    try:
-        data_str = _decompress(data_bytes) if is_compressed else data_bytes.decode('utf-8', errors='ignore')
-    except Exception as e:
-        data_str = f"Error decoding data: {e}"
-
-    return {
-        'signature':  signature,
-        'mode':       STEALTH_SIGNATURES[signature]['mode'],
-        'compressed': is_compressed,
-        'data':       data_str,
-    }
+    return None
 
 
 def detect_steganography_methods(image: Image.Image) -> List[str]:
@@ -260,6 +287,44 @@ def extract_png_text_chunks(image: Image.Image) -> dict:
     return dict(image.text)
 
 
+def extract_all_metadata_from_image(img: Image.Image, image_path: str = '') -> dict:
+    """
+    이미 열려 있는 PIL Image 객체에서 모든 메타데이터를 추출한다.
+    (변환 엔진이 파일을 한 번만 열도록 공유하기 위해 사용)
+    """
+    metadata: dict = {k: v.copy() if isinstance(v, dict) else v
+                      for k, v in METADATA_STRUCTURE.items()}
+    fmt_upper = (img.format or '').upper()
+    metadata['source_info'] = {
+        'file_path':  image_path,
+        'format':     img.format,
+        'dimensions': img.size,
+        'color_mode': img.mode,
+    }
+
+    metadata['standard_metadata'] = {
+        'exif':         extract_exif_data(img),
+        'png_text':     extract_png_text_chunks(img),
+        'xmp':          None,   # 미구현 (확장 예정)
+        'iptc':         {},
+        'jpeg_comment': img.info.get('comment', ''),
+    }
+
+    # 손실 포맷(JPEG)에는 LSB 스테가노그래피가 살아남지 않으므로 풀 디코드를 건너뛴다.
+    if fmt_upper not in ('JPEG', 'JPG'):
+        metadata['steganography_data'] = extract_stealth_pnginfo(img)
+    else:
+        metadata['steganography_data'] = None
+
+    raw_data, detected_tool = detect_ai_generator_type(metadata)
+    metadata['ai_generation_info'] = {
+        'detected_tool': detected_tool,
+        'raw_data':      raw_data,
+        'parameters':    parse_ai_parameters(raw_data, detected_tool),
+    }
+    return metadata
+
+
 def extract_all_metadata(image_path: str) -> Optional[dict]:
     """
     이미지 파일에서 가능한 모든 메타데이터를 추출한다.
@@ -267,39 +332,12 @@ def extract_all_metadata(image_path: str) -> Optional[dict]:
     Returns:
         메타데이터 딕셔너리, 파일 읽기 실패 시 None.
     """
-    metadata: dict = {k: v.copy() if isinstance(v, dict) else v
-                      for k, v in METADATA_STRUCTURE.items()}
     try:
         with Image.open(image_path) as img:
-            metadata['source_info'] = {
-                'file_path':  image_path,
-                'format':     img.format,
-                'dimensions': img.size,
-                'color_mode': img.mode,
-            }
-
-            metadata['standard_metadata'] = {
-                'exif':         extract_exif_data(img),
-                'png_text':     extract_png_text_chunks(img),
-                'xmp':          None,   # 미구현 (확장 예정)
-                'iptc':         {},
-                'jpeg_comment': img.info.get('comment', ''),
-            }
-
-            metadata['steganography_data'] = extract_stealth_pnginfo(img)
-
-            raw_data, detected_tool = detect_ai_generator_type(metadata)
-            metadata['ai_generation_info'] = {
-                'detected_tool': detected_tool,
-                'raw_data':      raw_data,
-                'parameters':    parse_ai_parameters(raw_data, detected_tool),
-            }
-
+            return extract_all_metadata_from_image(img, image_path)
     except OSError as e:
         logger.error(f"메타데이터 추출 실패: {image_path} — {e}", module='metadata')
         return None
-
-    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +399,8 @@ def prepare_save_options(
     save_opts: dict = {}
     if not source_metadata:
         return save_opts
+    if isinstance(settings, dict) and not settings.get('preserve_enabled', True):
+        return save_opts
 
     fmt = target_format.upper().replace('JPEG', 'JPG')
     standard = source_metadata.get('standard_metadata', {})
@@ -369,9 +409,22 @@ def prepare_save_options(
     exif_data = standard.get('exif')
     if exif_data and fmt in ('JPG', 'JPEG', 'WEBP', 'PNG'):
         try:
-            save_opts['exif'] = piexif.dump(exif_data)
+            exif_copy = copy.deepcopy(exif_data)
+            # CFAPattern/SceneType(41729)이 int로 파싱되면 piexif.dump가 ValueError를 일으키므로 제거
+            if isinstance(exif_copy.get('Exif'), dict) and 41729 in exif_copy['Exif']:
+                if not isinstance(exif_copy['Exif'][41729], bytes):
+                    del exif_copy['Exif'][41729]
+            save_opts['exif'] = piexif.dump(exif_copy)
         except Exception:
             pass
+
+    # 1.5 JPEG 코멘트 보존
+    if fmt == 'JPG':
+        comment = standard.get('jpeg_comment')
+        if isinstance(comment, str) and comment:
+            save_opts['comment'] = comment.encode('utf-8')
+        elif isinstance(comment, (bytes, bytearray)) and comment:
+            save_opts['comment'] = bytes(comment)
 
     # 2. PNG 텍스트 청크 보존 (PNG 전용)
     if fmt == 'PNG':

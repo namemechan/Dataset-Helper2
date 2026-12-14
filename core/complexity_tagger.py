@@ -21,16 +21,20 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageChops, ImageStat, __version__ as PILLOW_VERSION
+import psutil
+from PIL import Image, __version__ as PILLOW_VERSION
+
+from utils.common import IMAGE_EXTENSIONS
+from utils.settings import APP_DIR
 cv2.setNumThreads(1)
 
 ATTRS = ('brightness', 'saturation', 'contrast', 'color_temperature', 'complexity')
 LABELS = {a: ('very_low', 'low', 'medium', 'high', 'very_high') for a in ATTRS}
 LABELS['color_temperature'] = ('very_cool', 'cool', 'neutral', 'warm', 'very_warm')
-EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff'}
+EXTS = set(IMAGE_EXTENSIONS) - {'.gif'}
 FIELDS = ('path', 'size', 'mtime_ns', 'width', 'height', *ATTRS,
           'in_calib', 'status', 'error')
-METRIC_VERSION = 'v9'
+METRIC_VERSION = 'v11'
 _CX_SCALE_WEIGHTS = (0.5, 0.3, 0.2)
 _CX_NOISE_FLOOR = 3.0
 _CX_SIGMA_MIN = 1.0
@@ -44,6 +48,8 @@ _CX_DIVERSITY_PRIOR = 0.5
 _CX_PATCHES_PER_LONG_SIDE = 32
 _CX_NOISE_WINDOW_DIVISOR = 48
 _CX_REFERENCE_LONG_SIDE = 768.0
+_CX_AGG_BLUR = 3  # box size on the canvas-relative grid
+_CX_ALGO = 'aggregate_threshold_cell_log_v1'
 _CX_KERNEL = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
 _CX_NOISE_CONSTANT = math.sqrt(math.pi / 2.0) / 6.0
 
@@ -65,12 +71,21 @@ def _metric_metadata(resolution: dict | None = None) -> dict:
             'opencv_version': cv2.__version__,
             'patches_per_long_side': _CX_PATCHES_PER_LONG_SIDE,
             'noise_window_divisor': _CX_NOISE_WINDOW_DIVISOR,
-            'relative_unit_reference': _CX_REFERENCE_LONG_SIDE}
+            'relative_unit_reference': _CX_REFERENCE_LONG_SIDE,
+            'complexity_algo': _CX_ALGO,
+            'aggregation_blur': _CX_AGG_BLUR}
+
+
+_METRIC_ALGO_KEYS = (
+    'version', 'resolution', 'patches_per_long_side',
+    'noise_window_divisor', 'relative_unit_reference',
+    'complexity_algo', 'aggregation_blur',
+)
 
 
 def _metric_matches(metric: dict, resolution: dict | None = None) -> bool:
     expected = _metric_metadata(resolution)
-    return all(metric.get(key) == value for key, value in expected.items())
+    return all(metric.get(key) == expected[key] for key in _METRIC_ALGO_KEYS)
 
 
 def _noise_sigma(channel: np.ndarray, patch: int, percentile: float = 10.0) -> float:
@@ -87,15 +102,41 @@ def _noise_sigma(channel: np.ndarray, patch: int, percentile: float = 10.0) -> f
     return _CX_NOISE_CONSTANT * float(np.percentile(patch_means, percentile))
 
 
+def _canonical_density(field: np.ndarray, pixel_unit: float) -> np.ndarray:
+    """Linearly aggregate a non-negative response onto a relative canvas grid."""
+    if pixel_unit > 1.0:
+        height, width = field.shape
+        field = cv2.resize(
+            field,
+            (max(1, round(width / pixel_unit)), max(1, round(height / pixel_unit))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.blur(field, (_CX_AGG_BLUR, _CX_AGG_BLUR), borderType=cv2.BORDER_REFLECT)
+
+
+def _resize_lab(current: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize Lab data with less peak memory when the input is uint8."""
+    if current.dtype == np.uint8:
+        return np.stack([
+            cv2.resize(current[..., i].astype(np.float32), size, interpolation=cv2.INTER_AREA)
+            for i in range(3)
+        ], axis=-1)
+    return cv2.resize(current, size, interpolation=cv2.INTER_AREA)
+
+
 def _complexity_detail(lab: np.ndarray, want_orientation: bool,
                        pixel_unit: float, noise_patch: int):
-    """Return noise-suppressed luminance/chroma detail and optional directions."""
+    """Return linear detail maps on the canvas grid and optional native directions.
+
+    Thresholding is applied after linear aggregation. Log compression is deferred
+    until the detail map has been averaged into patch cells.
+    """
     luminance_detail = None
     chroma_detail = None
-    jxx = jyy = jxy = None
+    jxx = jyy = jxy = orient_weight = None
     channel_weights = (1.0, _CX_CHROMA_WEIGHT, _CX_CHROMA_WEIGHT)
     for channel_idx in range(3):
-        channel = np.ascontiguousarray(lab[..., channel_idx])
+        channel = np.ascontiguousarray(lab[..., channel_idx], dtype=np.float32)
         # Express both gradients and the estimated noise in image-relative units.
         sigma = max(_noise_sigma(channel, patch=noise_patch) * pixel_unit,
                     _CX_SIGMA_MIN) * math.sqrt(12.0)
@@ -104,7 +145,8 @@ def _complexity_detail(lab: np.ndarray, want_orientation: bool,
         gx *= pixel_unit
         gy *= pixel_unit
         magnitude = np.hypot(gx, gy)
-        response = np.log1p(np.maximum(magnitude - _CX_NOISE_FLOOR * sigma, 0.0) / sigma)
+        density = _canonical_density(magnitude, pixel_unit)
+        response = np.maximum(density - _CX_NOISE_FLOOR * sigma, 0.0) / sigma
         if channel_idx == 0:
             luminance_detail = response
         elif chroma_detail is None:
@@ -114,13 +156,15 @@ def _complexity_detail(lab: np.ndarray, want_orientation: bool,
         if want_orientation:
             weight = channel_weights[channel_idx]
             xx, yy, xy = weight * gx * gx, weight * gy * gy, weight * gx * gy
+            linear = weight * np.maximum(magnitude - _CX_NOISE_FLOOR * sigma, 0.0)
             if jxx is None:
-                jxx, jyy, jxy = xx, yy, xy
+                jxx, jyy, jxy, orient_weight = xx, yy, xy, linear
             else:
                 jxx += xx
                 jyy += yy
                 jxy += xy
-        del channel, gx, gy, magnitude, response
+                orient_weight += linear
+        del channel, gx, gy, magnitude, density, response
 
     if chroma_detail is None:
         chroma_detail = np.zeros_like(luminance_detail)
@@ -132,23 +176,21 @@ def _complexity_detail(lab: np.ndarray, want_orientation: bool,
             ((theta + np.pi / 2.0) / np.pi * _CX_ORIENTATION_BINS).astype(np.int32),
             0, _CX_ORIENTATION_BINS - 1,
         )
-    return detail, luminance_detail, chroma_detail, orientation
+    return detail, luminance_detail, chroma_detail, orientation, orient_weight
 
 
 def _hellinger_distance(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     return np.sqrt(0.5 * np.sum((np.sqrt(left) - np.sqrt(right)) ** 2, axis=-1))
 
 
-def complexity(rgb):
-    """Native-resolution, noise-suppressed local detail score in [0, 1)."""
-    source = rgb if rgb.mode == 'RGB' else rgb.convert('RGB')
-    rgb_array = np.ascontiguousarray(np.asarray(source, dtype=np.uint8))
+def _complexity_from_array(rgb_array: np.ndarray) -> float:
+    """Scale-aware, noise-suppressed local detail score in [0, 1) from uint8 RGB."""
     height, width = rgb_array.shape[:2]
     if min(height, width) < 16:
         raise ValueError('too_small')
 
     lab_u8 = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2LAB)
-    lab = lab_u8.astype(np.float32)
+    lab = lab_u8  # converted to float32 one channel at a time
     long_side = max(height, width)
     # Keep a stable number of patches per relative image extent rather than
     # using a fixed patch width in source pixels.
@@ -162,35 +204,34 @@ def complexity(rgb):
     current = lab
     for scale_idx in range(3):
         if scale_idx:
-            current = cv2.resize(
-                current,
-                (max(1, current.shape[1] // 2), max(1, current.shape[0] // 2)),
-                interpolation=cv2.INTER_AREA,
+            current = _resize_lab(
+                current, (max(1, current.shape[1] // 2), max(1, current.shape[0] // 2))
             )
         scale_unit = long_side / (_CX_REFERENCE_LONG_SIDE * (2 ** scale_idx))
         noise_patch = max(
             1, round(max(current.shape[:2]) / _CX_NOISE_WINDOW_DIVISOR)
         )
-        detail, luminance_detail, chroma_detail, orientation = _complexity_detail(
+        detail, luminance_detail, chroma_detail, orientation, orient_weight = _complexity_detail(
             current, want_orientation=(scale_idx == 0),
             pixel_unit=scale_unit, noise_patch=noise_patch,
         )
         size = (nx, ny)
-        scale_cells.append(cv2.resize(detail, size, interpolation=cv2.INTER_AREA).ravel())
+        scale_cells.append(np.log1p(
+            cv2.resize(detail, size, interpolation=cv2.INTER_AREA)
+        ).ravel())
         scale_luminance.append(cv2.resize(luminance_detail, size, interpolation=cv2.INTER_AREA).ravel())
         scale_chroma.append(cv2.resize(chroma_detail, size, interpolation=cv2.INTER_AREA).ravel())
 
         if scale_idx == 0:
-            orientation_histogram = np.zeros((patch_count, bin_count), dtype=np.float64)
-            for row in range(ny):
-                y0, y1 = row * height // ny, (row + 1) * height // ny
-                for col in range(nx):
-                    x0, x1 = col * width // nx, (col + 1) * width // nx
-                    patch_orientation = orientation[y0:y1, x0:x1].ravel()
-                    patch_detail = detail[y0:y1, x0:x1].ravel()
-                    orientation_histogram[row * nx + col] = np.bincount(
-                        patch_orientation, weights=patch_detail, minlength=bin_count
-                    )
+            row_idx = (np.arange(height, dtype=np.int32) * ny) // height
+            col_idx = (np.arange(width, dtype=np.int32) * nx) // width
+            patch_ids = row_idx[:, None] * nx + col_idx[None, :]
+            flat_bins = (patch_ids * bin_count + orientation).ravel()
+            orientation_histogram = np.bincount(
+                flat_bins,
+                weights=orient_weight.ravel(),
+                minlength=patch_count * bin_count,
+            ).reshape(patch_count, bin_count).astype(np.float64, copy=False)
 
     patch_detail = sum(weight * values for weight, values in zip(_CX_SCALE_WEIGHTS, scale_cells))
     detail_score = float(np.mean(patch_detail ** _CX_PNORM) ** (1.0 / _CX_PNORM))
@@ -250,6 +291,13 @@ def complexity(rgb):
     return core / (1.0 + core)
 
 
+def complexity(rgb):
+    """Scale-aware, noise-suppressed local detail score in [0, 1)."""
+    source = rgb if rgb.mode == 'RGB' else rgb.convert('RGB')
+    rgb_array = np.ascontiguousarray(np.asarray(source, dtype=np.uint8))
+    return _complexity_from_array(rgb_array)
+
+
 def _norm(rel: str) -> str:
     return unicodedata.normalize('NFC', rel.replace('\\', '/'))
 
@@ -295,17 +343,24 @@ def analyze_image(path: str, resolution: dict | None = None):
         rgb = rgb.resize(size, Image.Resampling.BOX)
     if min(rgb.size) < 16:
         raise ValueError('too_small')
-    complexity_value = complexity(rgb)
-    lum = rgb.convert('L')
-    r, g, b = rgb.split()
-    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
-    mn = ImageChops.darker(ImageChops.darker(r, g), b)
-    mr, _, mb = ImageStat.Stat(rgb).mean
+    rgb_array = np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
+    complexity_value = _complexity_from_array(rgb_array)
+    r = rgb_array[..., 0].astype(np.float32)
+    g = rgb_array[..., 1].astype(np.float32)
+    b = rgb_array[..., 2].astype(np.float32)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    mx = np.maximum(np.maximum(r, g), b) / 255.0
+    mn = np.minimum(np.minimum(r, g), b) / 255.0
+    chroma = mx - mn
+    # 저명도 원색 이미지도 채도를 정확히 반영하되 순수 암부 양자화 노이즈는 억제
+    saturation = float(np.clip(np.mean((chroma / (mx + 0.05)) * 1.05), 0.0, 1.0))
+    mr = float(r.mean())
+    mb = float(b.mean())
     values = {
-        'brightness': ImageStat.Stat(lum).mean[0] / 255,
-        'saturation': ImageStat.Stat(ImageChops.difference(mx, mn)).mean[0] / 255,
-        'contrast': ImageStat.Stat(lum).stddev[0] / 255,
-        'color_temperature': (mr - mb) / (mr + mb) if mr + mb else 0.0,
+        'brightness': float(lum.mean()),
+        'saturation': saturation,
+        'contrast': float(lum.std()),
+        'color_temperature': (mr - mb) / (mr + mb + 12.75),
         'complexity': complexity_value,
     }
     return w0, h0, {key: round(value, 6) for key, value in values.items()}
@@ -416,16 +471,24 @@ def _parse_item(value: str):
 
 
 def split_tag(text: str):
-    body = text.rstrip().rstrip(',').rstrip()
-    found = {}
-    while body:
-        i = body.rfind(',')
-        parsed = _parse_item(body[i + 1:])
-        if parsed is None:
-            break
-        found.setdefault(*parsed)
-        body = body[:i].rstrip() if i >= 0 else ''
-    return body, found
+    """캡션 전체에서 쉼표로 구분된 속성 태그를 찾아 분리하고 나머지 본문과 함께 반환한다."""
+    trimmed = text.rstrip().rstrip(',').rstrip()
+    if not trimmed:
+        return '', {}
+    tokens = trimmed.split(',')
+    kept: list[str] = []
+    found: dict[str, str] = {}
+    for token in tokens:
+        parsed = _parse_item(token)
+        if parsed is not None:
+            found.setdefault(*parsed)
+        else:
+            stripped = token.strip()
+            if stripped:
+                kept.append(stripped)
+    if not found:
+        return trimmed, {}
+    return ', '.join(kept), found
 
 
 def tag_status(text: str) -> str:
@@ -487,7 +550,7 @@ class ComplexityTagger:
                 or any(c in self.name for c in '<>:"|?*')):
             raise ValueError('기준선 이름은 폴더 이름으로 사용할 수 있는 값이어야 합니다.')
         self.workspace = os.path.abspath(workspace_dir) if workspace_dir else os.path.join(
-            os.path.dirname(os.path.dirname(__file__)), 'workspace', self.name)
+            str(APP_DIR), 'workspace', self.name)
         self.csv_path = os.path.join(self.workspace, 'image_data.csv')
         self.json_path = os.path.join(self.workspace, 'calibration.json')
 
@@ -549,9 +612,49 @@ class ComplexityTagger:
     def _lock(self):
         os.makedirs(self.workspace, exist_ok=True)
         path = os.path.join(self.workspace, '.lock')
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
+        for attempt in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, f"{os.getpid()}\n".encode('ascii'))
+                finally:
+                    os.close(fd)
+                return path
+            except FileExistsError:
+                stale = False
+                try:
+                    with open(path, 'r', encoding='ascii') as f:
+                        content = f.read().strip()
+                    pid = int(content) if content else -1
+                    if pid <= 0 or not psutil.pid_exists(pid):
+                        stale = True
+                except (OSError, ValueError):
+                    stale = True
+                if stale and attempt == 0:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    continue
+                raise RuntimeError('이미 다른 작업이 이 기준선 폴더를 사용 중입니다.')
         return path
+
+    @staticmethod
+    def _write_cache_atomic(csv_path: str, rows: list[dict]) -> None:
+        directory = os.path.dirname(csv_path)
+        os.makedirs(directory, exist_ok=True)
+        by_path = {_norm(r['path']): r for r in rows if r.get('path')}
+        fd, tmp = tempfile.mkstemp(prefix='.image_data_', suffix='.csv', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=FIELDS, lineterminator='\n')
+                writer.writeheader()
+                for key in sorted(by_path):
+                    writer.writerow(by_path[key])
+            os.replace(tmp, csv_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     def calibrate(self, root: str, workers: int = 1, recursive: bool = True,
                   progress_cb=None,
@@ -564,17 +667,17 @@ class ComplexityTagger:
             cache = load_cache(self.csv_path)
             config_before = self._load_config()
             old_metric = config_before.get('metric', {})
-            if not _metric_matches(old_metric, resolution):
+            metric_changed = not _metric_matches(old_metric, resolution)
+            if metric_changed:
                 cache = {}
-                os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
-                with open(self.csv_path, 'w', encoding='utf-8', newline='') as f:
-                    csv.writer(f, lineterminator='\n').writerow(FIELDS)
             todo = []
             cached = []
+            stat_map = {}
             processed = 0
             for rel in paths:
                 path = os.path.join(root, *rel.split('/'))
                 st = os.stat(path)
+                stat_map[rel] = (st.st_size, st.st_mtime_ns)
                 row = cache.get(rel)
                 try:
                     valid = (row and int(row['size']) == st.st_size
@@ -590,15 +693,28 @@ class ComplexityTagger:
                     todo.append(rel)
             results = []
             if todo:
-                with multiprocessing.Pool(max(1, workers)) as pool:
-                    for row in pool.imap(_stat_row, [(root, rel, resolution) for rel in todo], chunksize=16):
-                        row['in_calib'] = 1 if row['path'] in selected else 0
+                tasks = [(root, rel, resolution) for rel in todo]
+                if workers > 1 and len(tasks) > 1:
+                    with multiprocessing.Pool(min(workers, len(tasks))) as pool:
+                        for row in pool.imap(_stat_row, tasks, chunksize=16):
+                            row['in_calib'] = '1' if row['path'] in selected else '0'
+                            results.append(row)
+                            processed += 1
+                            if progress_cb: progress_cb(processed, max(1, len(paths)), row['path'])
+                else:
+                    for task in tasks:
+                        row = _stat_row(task)
+                        row['in_calib'] = '1' if row['path'] in selected else '0'
                         results.append(row)
                         processed += 1
                         if progress_cb: progress_cb(processed, max(1, len(paths)), row['path'])
-                _append_cache(self.csv_path, results)
-            _append_cache(self.csv_path, cached)
-            compact_cache(self.csv_path)
+            if metric_changed:
+                self._write_cache_atomic(self.csv_path, results + cached)
+            else:
+                if results:
+                    _append_cache(self.csv_path, results)
+                _append_cache(self.csv_path, cached)
+                compact_cache(self.csv_path)
             cache.update({r['path']: r for r in results + cached})
             current_rows = {}
             for rel in paths:
@@ -606,10 +722,10 @@ class ComplexityTagger:
                 if not row:
                     continue
                 try:
-                    st = os.stat(os.path.join(root, *rel.split('/')))
-                    if int(row['size']) == st.st_size and int(row['mtime_ns']) == st.st_mtime_ns:
+                    sz, mtime_ns = stat_map[rel]
+                    if int(row['size']) == sz and int(row['mtime_ns']) == mtime_ns:
                         current_rows[rel] = row
-                except (OSError, KeyError, ValueError):
+                except (KeyError, ValueError):
                     continue
             values = {a: [] for a in ATTRS}
             for rel, row in current_rows.items():
@@ -617,14 +733,18 @@ class ComplexityTagger:
                     for a in ATTRS: values[a].append(float(row[a]))
             config = self._load_config()
             stats, thresholds, warnings = {}, config.get('thresholds', {}), []
+            if metric_changed and thresholds.get('complexity', {}).get('method') == 'manual':
+                thresholds.pop('complexity', None)
+                warnings.append('복잡도 계산 기준이 변경되어 기존 수동 경계값을 초기화했습니다. 새 자동 경계값을 확인하세요.')
             ps = config.get('percentiles', [5, 25, 75, 95])
             for attr, vals in values.items():
                 vals.sort()
                 if not vals: continue
+                mean = sum(vals) / len(vals)
                 ps_values = [percentile(vals, p) for p in (5, 25, 50, 75, 95)]
                 stats[attr] = {'count': len(vals), 'min': vals[0], 'max': vals[-1],
-                               'mean': sum(vals) / len(vals),
-                               'std': (sum((v - sum(vals)/len(vals))**2 for v in vals) / len(vals))**0.5,
+                               'mean': mean,
+                               'std': (sum((v - mean) ** 2 for v in vals) / len(vals)) ** 0.5,
                                **{f'p{p:02}': value for p, value in zip((5, 25, 50, 75, 95), ps_values)}}
                 bounds = [percentile(vals, p) for p in ps]
                 if thresholds.get(attr, {}).get('method') != 'manual':
@@ -673,6 +793,7 @@ class ComplexityTagger:
                         'updated': 0, 'unchanged': 0, 'skipped_tagged': 0,
                         'skipped_no_caption': 0, 'analysis_error': 0, 'write_error': 0}
             candidates, missing = [], []
+            stat_map = {}
             for idx, rel in enumerate(paths):
                 image = os.path.join(root, *rel.split('/'))
                 try:
@@ -693,6 +814,7 @@ class ComplexityTagger:
                 except OSError:
                     counters['analysis_error'] += 1
                     continue
+                stat_map[rel] = (st.st_size, st.st_mtime_ns)
                 row = cache.get(rel)
                 if row and int(row['size']) == st.st_size and int(row['mtime_ns']) == st.st_mtime_ns:
                     if row.get('status') == 'ok':
@@ -705,10 +827,14 @@ class ComplexityTagger:
 
             analyzed = []
             if missing:
-                with multiprocessing.Pool(max(1, workers)) as pool:
-                    analyzed = pool.map(_stat_row, [(root, rel, resolution) for rel in missing], chunksize=16)
+                tasks = [(root, rel, resolution) for rel in missing]
+                if workers > 1 and len(tasks) > 1:
+                    with multiprocessing.Pool(min(workers, len(tasks))) as pool:
+                        analyzed = pool.map(_stat_row, tasks, chunksize=16)
+                else:
+                    analyzed = [_stat_row(t) for t in tasks]
                 for row in analyzed:
-                    row['in_calib'] = 0
+                    row['in_calib'] = '0'
                     cache[row['path']] = row
                 counters['analyzed_now'] = len(analyzed)
             rows_by_path = {r['path']: r for r in analyzed}
@@ -738,12 +864,18 @@ class ComplexityTagger:
             counters['rows'] = []
             for rel in paths:
                 row = cache.get(rel)
+                st_pair = stat_map.get(rel)
+                if st_pair is None:
+                    try:
+                        st = os.stat(os.path.join(root, *rel.split('/')))
+                        st_pair = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        st_pair = None
                 try:
-                    st = os.stat(os.path.join(root, *rel.split('/')))
-                    if row and int(row['size']) == st.st_size and int(row['mtime_ns']) == st.st_mtime_ns:
+                    if st_pair and row and int(row['size']) == st_pair[0] and int(row['mtime_ns']) == st_pair[1]:
                         counters['rows'].append(row)
                         continue
-                except (OSError, KeyError, ValueError):
+                except (KeyError, ValueError):
                     pass
                 counters['rows'].append(
                     {'path': rel, 'status': 'not_analyzed', 'error': '', 'width': 0, 'height': 0,
@@ -758,9 +890,14 @@ class ComplexityTagger:
     def remove_tags(self, root: str, recursive: bool = True, dry_run: bool = False,
                     backup_dir: str | None = None) -> dict:
         # Deliberately does not access calibration or cache files.
-        files = list_captions(root)
-        if not recursive:
-            files = [p for p in files if os.path.dirname(p) == os.path.abspath(root)]
+        if recursive:
+            files = list_captions(root)
+        else:
+            with os.scandir(root) as it:
+                files = sorted(
+                    e.path for e in it
+                    if e.is_file(follow_symlinks=False) and e.name.lower().endswith('.txt')
+                )
         report = {'files': len(files), 'removed': 0, 'partial_removed': 0,
                   'no_tag': 0, 'write_error': 0}
         for path in files:
@@ -799,7 +936,8 @@ class ComplexityTagger:
             raise ValueError('경계값은 속성 범위 내에서 엄격히 오름차순이어야 합니다.')
         config = self._load_config()
         config.setdefault('thresholds', {})[attr] = {'method': 'manual', 'boundaries': values}
-        config['thresholds_hash'] = hashlib.sha1(json.dumps(config['thresholds'], sort_keys=True).encode()).hexdigest()
+        config['thresholds_hash'] = hashlib.sha1(json.dumps(
+            {a: config['thresholds'].get(a) for a in ATTRS}, sort_keys=True).encode()).hexdigest()
         self._save_config(config)
 
     def recalibrate(self, percentiles: list[float] | None = None) -> dict:

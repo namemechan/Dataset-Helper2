@@ -72,10 +72,8 @@ def set_theme(name: str) -> Theme:
         try:
             callback()
         except RuntimeError:
-            # PySide6 위젯이 이미 C++ 레벨에서 삭제된 경우 (deleteLater 등).
-            # 조용히 무시하고 다음 콜백을 진행한다 — 해제를 깜빡한 위젯이
-            # 있어도 테마 전환 자체가 막히면 안 되기 때문.
-            pass
+            # 이미 삭제된 C++ 위젯의 리스너는 목록에서 정리해 누수를 막는다.
+            unregister_theme_listener(callback)
 
     return get_theme(_active_theme_name)
 
@@ -104,6 +102,24 @@ def get_theme_name() -> str:
 def current_colors() -> Theme:
     """현재 활성 테마의 색상 팔레트를 딕셔너리로 반환한다."""
     return get_theme(_active_theme_name)
+
+
+def get_splitter_sizes(splitter, fallback: list[int] | None = None) -> list[int]:
+    """숨겨진 탭에서 [0, 0]이 저장되지 않도록 유효한 스플리터 크기만 반환한다."""
+    sizes = splitter.sizes()
+    if sizes and sum(sizes) > 0 and all(v > 0 for v in sizes):
+        return sizes
+    return list(fallback) if fallback else sizes
+
+
+def restore_splitter_sizes(splitter, value) -> list[int] | None:
+    """저장된 양수 스플리터 크기를 검증해 적용하고 복원된 리스트를 반환한다."""
+    if (isinstance(value, list) and len(value) == splitter.count()
+            and all(isinstance(v, (int, float)) and int(v) > 0 for v in value)):
+        ints = [int(v) for v in value]
+        splitter.setSizes(ints)
+        return ints
+    return None
 
 
 # ---------------------------------------------------------------------------

@@ -8,13 +8,117 @@ app.setStyleSheet(...) 으로 전체 앱에 재적용한다.
 
 from __future__ import annotations
 
+from PySide6.QtCore    import QPointF, QRectF, Qt
+from PySide6.QtGui     import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QProxyStyle, QStyle
+
 from ui.themes import Theme
 from ui.constants import (
     FONT_FAMILY_UI, FONT_FAMILY_MONO,
     FONT_SIZE_BASE, FONT_SIZE_SMALL, FONT_SIZE_MEDIUM,
     RADIUS_DEFAULT, RADIUS_SMALL,
     BTN_MIN_WIDTH, BTN_MIN_HEIGHT, INPUT_MIN_HEIGHT,
+    current_colors,
 )
+
+
+class AppProxyStyle(QProxyStyle):
+    """외부 아이콘 에셋 없이 체크박스(✓)·라디오(●) 인디케이터를 벡터로 그리는 스타일."""
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorCheckBox,
+            QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+        ):
+            self._draw_checkbox(option, painter)
+            return
+        if element == QStyle.PrimitiveElement.PE_IndicatorRadioButton:
+            self._draw_radio(option, painter)
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    @staticmethod
+    def _centered_square(rect, size: float = 14.0) -> QRectF:
+        cx = rect.x() + rect.width() / 2.0
+        cy = rect.y() + rect.height() / 2.0
+        return QRectF(cx - size / 2.0, cy - size / 2.0, size, size)
+
+    def _draw_checkbox(self, option, painter: QPainter) -> None:
+        colors = current_colors()
+        state = option.state
+        enabled = bool(state & QStyle.StateFlag.State_Enabled)
+        checked = bool(state & QStyle.StateFlag.State_On)
+        tristate = bool(state & QStyle.StateFlag.State_NoChange)
+        hovered = enabled and bool(state & QStyle.StateFlag.State_MouseOver)
+        selected = bool(state & QStyle.StateFlag.State_Selected)
+
+        box = self._centered_square(option.rect, 14.0).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if checked or tristate:
+            fill = QColor(colors['accent'] if enabled else colors['border'])
+            border = QColor('#ffffff' if selected else (colors['accent'] if enabled else colors['separator']))
+            mark_color = QColor('#ffffff' if enabled else colors['text_secondary'])
+        else:
+            fill = QColor(colors['bg_input'] if enabled else colors['bg_dark'])
+            border = QColor(colors['accent'] if hovered else (colors['border'] if enabled else colors['separator']))
+            mark_color = None
+
+        painter.setBrush(fill)
+        painter.setPen(QPen(border, 1.2))
+        painter.drawRoundedRect(box, 3.0, 3.0)
+
+        if checked and mark_color is not None:
+            pen = QPen(mark_color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            poly = QPolygonF([
+                QPointF(box.left() + 2.8, box.center().y() + 0.3),
+                QPointF(box.left() + 5.3, box.bottom() - 3.0),
+                QPointF(box.right() - 2.6, box.top() + 3.2),
+            ])
+            painter.drawPolyline(poly)
+        elif tristate and mark_color is not None:
+            pen = QPen(mark_color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(
+                QPointF(box.left() + 3.0, box.center().y()),
+                QPointF(box.right() - 3.0, box.center().y()),
+            )
+
+        painter.restore()
+
+    def _draw_radio(self, option, painter: QPainter) -> None:
+        colors = current_colors()
+        state = option.state
+        enabled = bool(state & QStyle.StateFlag.State_Enabled)
+        checked = bool(state & QStyle.StateFlag.State_On)
+        hovered = enabled and bool(state & QStyle.StateFlag.State_MouseOver)
+
+        circle = self._centered_square(option.rect, 14.0).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if checked:
+            fill = QColor(colors['accent'] if enabled else colors['border'])
+            border = QColor(colors['accent'] if enabled else colors['separator'])
+            dot = QColor('#ffffff' if enabled else colors['text_secondary'])
+        else:
+            fill = QColor(colors['bg_input'] if enabled else colors['bg_dark'])
+            border = QColor(colors['accent'] if hovered else (colors['border'] if enabled else colors['separator']))
+            dot = None
+
+        painter.setBrush(fill)
+        painter.setPen(QPen(border, 1.2))
+        painter.drawEllipse(circle)
+
+        if dot is not None:
+            painter.setBrush(dot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(circle.center(), 2.8, 2.8)
+
+        painter.restore()
 
 
 def build_qss(theme: Theme) -> str:
@@ -40,9 +144,9 @@ def build_qss(theme: Theme) -> str:
     log_text       = theme['log_text']
     hover_row      = theme['hover_row']
 
-    # 강조 버튼 글자색: 라이트 테마의 테라코타는 어두운 편이라 흰 글자가 맞고,
-    # 다크 테마의 인디고도 흰 글자가 맞으므로 공통으로 흰색을 사용한다.
+    # 강조 버튼 글자색 및 다크 모드 그룹 제목 강조색
     accent_text = '#ffffff'
+    title_accent = accent_hover if theme.get('name') == 'dark' else accent
 
     return f"""
 /* ─────────────────────────────────────────────
@@ -76,12 +180,12 @@ QTabWidget::pane {{
 QTabBar::tab {{
     background-color: {bg_dark};
     color: {text_secondary};
-    padding: 5px 16px;
+    padding: 5px 10px;
     border: 1px solid {border};
     border-bottom: none;
     border-top-left-radius: {RADIUS_SMALL};
     border-top-right-radius: {RADIUS_SMALL};
-    min-width: 70px;
+    min-width: 60px;
     font-size: {FONT_SIZE_SMALL}pt;
 }}
 
@@ -112,14 +216,15 @@ QPushButton {{
 }}
 
 QPushButton:hover {{
-    background-color: {accent};
+    background-color: {hover_row};
     border-color: {accent};
-    color: {accent_text};
+    color: {text_primary};
 }}
 
 QPushButton:pressed {{
-    background-color: {accent_press};
+    background-color: {bg_panel};
     border-color: {accent_press};
+    color: {text_primary};
 }}
 
 QPushButton:disabled {{
@@ -140,10 +245,19 @@ QPushButton[accent="true"] {{
 QPushButton[accent="true"]:hover {{
     background-color: {accent_hover};
     border-color: {accent_hover};
+    color: {accent_text};
 }}
 
 QPushButton[accent="true"]:pressed {{
     background-color: {accent_press};
+    border-color: {accent_press};
+    color: {accent_text};
+}}
+
+QPushButton[accent="true"]:disabled {{
+    background-color: {bg_dark};
+    color: {text_secondary};
+    border-color: {separator};
 }}
 
 /* 위험(삭제) 버튼 */
@@ -155,7 +269,20 @@ QPushButton[danger="true"] {{
 
 QPushButton[danger="true"]:hover {{
     background-color: {error};
+    border-color: {error};
     color: #ffffff;
+}}
+
+QPushButton[danger="true"]:pressed {{
+    background-color: {error};
+    border-color: {error};
+    color: #ffffff;
+}}
+
+QPushButton[danger="true"]:disabled {{
+    background-color: {bg_dark};
+    color: {text_secondary};
+    border-color: {separator};
 }}
 
 /* ─────────────────────────────────────────────
@@ -175,11 +302,12 @@ QSpinBox, QDoubleSpinBox, QComboBox {{
 }}
 
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
-QSpinBox:focus, QDoubleSpinBox:focus {{
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border-color: {accent};
 }}
 
-QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{
+QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled,
+QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
     background-color: {bg_dark};
     color: {text_secondary};
 }}
@@ -216,7 +344,7 @@ QPlainTextEdit[mono="true"], QTextEdit[mono="true"] {{
 }}
 
 /* ─────────────────────────────────────────────
-   체크박스 / 라디오버튼
+   체크박스 / 라디오버튼 (벡터 인디케이터는 AppProxyStyle이 렌더링)
 ───────────────────────────────────────────── */
 QCheckBox, QRadioButton {{
     spacing: 5px;
@@ -224,30 +352,8 @@ QCheckBox, QRadioButton {{
     font-size: {FONT_SIZE_SMALL}pt;
 }}
 
-QCheckBox::indicator {{
-    width: 14px;
-    height: 14px;
-    border: 1px solid {border};
-    border-radius: 3px;
-    background-color: {bg_input};
-}}
-
-QCheckBox::indicator:checked {{
-    background-color: {accent};
-    border-color: {accent};
-}}
-
-QRadioButton::indicator {{
-    width: 13px;
-    height: 13px;
-    border: 1px solid {border};
-    border-radius: 7px;
-    background-color: {bg_input};
-}}
-
-QRadioButton::indicator:checked {{
-    background-color: {accent};
-    border-color: {accent};
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {text_secondary};
 }}
 
 /* ─────────────────────────────────────────────
@@ -267,7 +373,7 @@ QGroupBox::title {{
     subcontrol-position: top left;
     padding: 0 5px;
     left: 10px;
-    color: {accent};
+    color: {title_accent};
     font-size: {FONT_SIZE_SMALL}pt;
     font-weight: bold;
 }}
@@ -328,8 +434,8 @@ QTableView::item:selected, QTreeWidget::item:selected {{
     color: #ffffff;
 }}
 
-QListView::item:hover, QTreeView::item:hover,
-QTableView::item:hover, QTreeWidget::item:hover {{
+QListView::item:hover:!selected, QTreeView::item:hover:!selected,
+QTableView::item:hover:!selected, QTreeWidget::item:hover:!selected {{
     background-color: {hover_row};
 }}
 
@@ -425,9 +531,27 @@ QToolTip {{
    스플리터
 ───────────────────────────────────────────── */
 QSplitter::handle {{
-    background-color: {border};
+    background-color: {separator};
 }}
 
-QSplitter::handle:horizontal {{ width: 2px; }}
-QSplitter::handle:vertical   {{ height: 2px; }}
+QSplitter::handle:horizontal {{ width: 4px; }}
+QSplitter::handle:vertical   {{ height: 4px; }}
+
+QSplitter::handle:hover {{
+    background-color: {accent};
+}}
+
+/* ─────────────────────────────────────────────
+   상태바
+───────────────────────────────────────────── */
+QStatusBar {{
+    background-color: {bg_dark};
+    border-top: 1px solid {separator};
+    color: {text_secondary};
+    font-size: {FONT_SIZE_SMALL}pt;
+}}
+
+QStatusBar::item {{
+    border: none;
+}}
 """

@@ -13,11 +13,9 @@ LIGHT_THEME <-> DARK_THEME 를 전환해 app.setStyleSheet() 를 다시 호출�
 - LIGHT_THEME : Claude 데스크톱 앱의 라이트 모드와 비슷한 느낌을 의도했다.
   순백색이 아닌 부드러운 크림/베이지 배경, 차분한 채도의 테라코타 계열
   강조색을 사용해 눈이 편안하면서도 너무 차갑지 않은 분위기를 만든다.
-- DARK_THEME : 무채색에 가까운 짙은 차콜(그래파이트) 배경에, 흔히 쓰이는
-  Indigo/Purple 계열 대신 채도를 낮춘 딥 틸(청록) 강조색을 사용한다.
-  Indigo 계열은 다크 테마에서 가장 흔하게 보이는 조합이라 차별성이
-  떨어진다는 평가가 있어, 보다 차분하고 고급스러운 느낌을 주는
-  muted teal/petrol 톤으로 교체했다.
+- DARK_THEME : 무채색에 가까운 짙은 차콜(그래파이트) 배경에, 차분하고 가독성 높은
+  딥 블루(Cobalt/Royal Blue) 강조색을 사용한다. WCAG AA(4.5:1 이상) 대비를
+  충족하도록 밝기와 채도를 조율했다.
 """
 
 from __future__ import annotations
@@ -63,16 +61,16 @@ LIGHT_THEME: Theme = {
     'bg_panel': '#faf9f6',   # 패널·카드 배경 — 부드러운 아이보리
     'bg_input': '#e9e8e2',   # 입력 필드 배경
 
-    'accent':       '#c2682f',   # 차분한 테라코타/번트오렌지
-    'accent_hover': '#d97b42',   # hover 시 약간 밝게
-    'accent_press': '#a3551f',   # press 시 약간 어둡게
+    'accent':       '#b35a24',   # 차분한 테라코타/번트오렌지 (WCAG AA 4.77:1)
+    'accent_hover': '#9e4d1c',   # hover 시 선명하게 어둡게 (대비 5.6:1+)
+    'accent_press': '#873f15',   # press 시 짙게
 
-    'success': '#3d8a5f',   # 차분한 포레스트그린
-    'warning': '#b8762b',   # 차분한 앰버
-    'error':   '#c0432f',   # 차분한 레드 (테라코타와 구분되도록 톤 조정)
+    'success': '#2f7a4f',   # 차분한 포레스트그린 (WCAG AA 4.96:1)
+    'warning': '#9a5f1a',   # 차분한 앰버 (WCAG AA 4.95:1)
+    'error':   '#c0432f',   # 차분한 레드 (WCAG AA 4.88:1)
 
     'text_primary':   '#2b2922',   # 거의 검정에 가까운 웜 다크브라운
-    'text_secondary': '#86807a',   # 톤 다운된 웜 그레이
+    'text_secondary': '#655f58',   # 웜 그레이 (WCAG AA 5.14:1+ on all surfaces)
 
     'border':    '#e3ddd1',   # 옅은 베이지 보더
     'separator': '#ece8df',
@@ -84,7 +82,7 @@ LIGHT_THEME: Theme = {
 }
 
 # ---------------------------------------------------------------------------
-# 다크 — 차콜(그래파이트) + 무디 틸(청록). 흔한 Indigo 계열을 피해 차별화.
+# 다크 — 차콜(그래파이트) + 딥 블루 (WCAG AA 대비 조율)
 # ---------------------------------------------------------------------------
 
 DARK_THEME: Theme = {
@@ -94,9 +92,9 @@ DARK_THEME: Theme = {
     'bg_panel': '#1d2023',   # 패널·카드 배경 — 살짝 밝은 그래파이트
     'bg_input': '#262a2d',   # 입력 필드 배경
 
-    'accent':       '#4d8dff',   # 세련된 딥 블루
-    'accent_hover': '#70a6ff',   # hover 시 밝은 블루
-    'accent_press': '#376bc7',   # press 시 짙은 블루
+    'accent':       '#2f6bd6',   # 세련된 딥 블루 (#ffffff 대비 5.01:1)
+    'accent_hover': '#508bf4',   # 밝은 블루 (어두운 배경 위 텍스트/타이틀 대비 4.9:1+)
+    'accent_press': '#2355b0',   # press 시 짙은 블루
 
     'success': '#7fbf7f',   # 차분한 세이지그린
     'warning': '#d9a256',   # 차분한 앰버

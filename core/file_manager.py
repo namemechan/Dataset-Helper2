@@ -6,8 +6,9 @@ core/file_manager.py
 
 from __future__ import annotations
 
-import shutil
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import List, Tuple
 
@@ -29,6 +30,35 @@ class FileManager:
     def __init__(self, folder_path: str) -> None:
         self.folder = Path(folder_path)
 
+    def _scan_stems(self, recursive: bool) -> Tuple[List[Path], List[Path], set, set]:
+        """단일 순회로 이미지·텍스트 파일 목록과 (부모, 소문자 stem) 키 집합을 수집한다."""
+        images: List[Path] = []
+        texts:  List[Path] = []
+        image_keys: set = set()
+        text_keys:  set = set()
+
+        def _visit(directory: str, names: List[str]) -> None:
+            dir_key = os.path.normcase(directory)
+            for name in names:
+                ext = os.path.splitext(name)[1].lower()
+                if ext in IMAGE_EXTENSIONS:
+                    p = Path(directory) / name
+                    images.append(p)
+                    image_keys.add((dir_key, os.path.splitext(name)[0].casefold()))
+                elif ext == TEXT_EXTENSION:
+                    p = Path(directory) / name
+                    texts.append(p)
+                    text_keys.add((dir_key, os.path.splitext(name)[0].casefold()))
+
+        if recursive:
+            for dirpath, _dirs, filenames in os.walk(self.folder):
+                _visit(dirpath, filenames)
+        else:
+            with os.scandir(self.folder) as it:
+                _visit(str(self.folder), [e.name for e in it if e.is_file()])
+
+        return images, texts, image_keys, text_keys
+
     # ------------------------------------------------------------------
     # 탐색
     # ------------------------------------------------------------------
@@ -36,52 +66,29 @@ class FileManager:
     def find_single_images(self, recursive: bool = False) -> List[Path]:
         """
         짝이 없는 이미지 파일 목록을 반환한다 (대응하는 .txt 파일 없음).
-
-        Args:
-            recursive: True 이면 하위 폴더도 탐색
-
-        Returns:
-            이름 기준 오름차순 정렬된 파일 경로 목록
         """
-        if not self.folder.exists():
+        if not self.folder.is_dir():
             return []
 
-        files        = self.folder.rglob('*') if recursive else self.folder.iterdir()
-        single: List[Path] = []
-
-        for f in files:
-            if f.is_file() and is_image_file(f):
-                if not f.with_suffix(TEXT_EXTENSION).exists():
-                    single.append(f)
-
+        images, _texts, _img_keys, text_keys = self._scan_stems(recursive)
+        single = [
+            img for img in images
+            if (os.path.normcase(str(img.parent)), img.stem.casefold()) not in text_keys
+        ]
         return sorted(single, key=self._natural_path_key)
 
     def find_single_texts(self, recursive: bool = False) -> List[Path]:
         """
         짝이 없는 텍스트 파일 목록을 반환한다 (대응하는 이미지 파일 없음).
-
-        Args:
-            recursive: True 이면 하위 폴더도 탐색
-
-        Returns:
-            이름 기준 오름차순 정렬된 파일 경로 목록
         """
-        if not self.folder.exists():
+        if not self.folder.is_dir():
             return []
 
-        files        = self.folder.rglob('*') if recursive else self.folder.iterdir()
-        single: List[Path] = []
-
-        for f in files:
-            if not f.is_file() or not is_text_file(f):
-                continue
-            has_pair = any(
-                f.with_suffix(ext).exists()
-                for ext in IMAGE_EXTENSIONS
-            )
-            if not has_pair:
-                single.append(f)
-
+        _images, texts, image_keys, _txt_keys = self._scan_stems(recursive)
+        single = [
+            txt for txt in texts
+            if (os.path.normcase(str(txt.parent)), txt.stem.casefold()) not in image_keys
+        ]
         return sorted(single, key=self._natural_path_key)
 
     # ------------------------------------------------------------------
@@ -115,9 +122,15 @@ class FileManager:
         Returns:
             (성공 수, 실패 수)
         """
+        if not dest_folder or not str(dest_folder).strip():
+            return 0, len(files)
+
         dest = Path(dest_folder)
         try:
             dest.mkdir(parents=True, exist_ok=True)
+            dest_resolved = dest.resolve()
+            with os.scandir(dest) as it:
+                used_names = {e.name.casefold() for e in it}
         except Exception as e:
             print(f"폴더 생성 실패: {e}")
             return 0, len(files)
@@ -126,16 +139,17 @@ class FileManager:
         for f in files:
             try:
                 if f.exists():
-                    # 같은 이름의 파일을 덮어쓰지 않고 _1, _2 … 를 붙여 보존한다.
-                    if f.parent.resolve() == dest.resolve():
+                    if f.parent.resolve() == dest_resolved:
                         fail += 1
                         continue
-                    target = dest / f.name
+                    candidate_name = f.name
                     counter = 1
-                    while target.exists():
-                        target = dest / f'{f.stem}_{counter}{f.suffix}'
+                    while candidate_name.casefold() in used_names:
+                        candidate_name = f'{f.stem}_{counter}{f.suffix}'
                         counter += 1
+                    target = dest / candidate_name
                     shutil.move(str(f), str(target))
+                    used_names.add(candidate_name.casefold())
                     success += 1
                 else:
                     fail += 1
@@ -152,4 +166,11 @@ class FileManager:
         """파일 목록을 개행 구분 문자열로 반환한다."""
         if not files:
             return "파일이 없습니다."
-        return '\n'.join(f.name for f in files)
+        lines: List[str] = []
+        base = self.folder.resolve() if self.folder.exists() else self.folder
+        for f in files:
+            try:
+                lines.append(str(f.resolve().relative_to(base)))
+            except ValueError:
+                lines.append(f.name)
+        return '\n'.join(lines)

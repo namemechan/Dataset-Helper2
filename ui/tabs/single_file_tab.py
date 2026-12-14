@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore    import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QCheckBox, QMessageBox, QFileDialog,
+    QPushButton, QCheckBox, QProgressBar, QMessageBox, QFileDialog,
 )
 
 from core.file_manager import FileManager
@@ -25,7 +25,7 @@ from ui.constants import PADDING_DEFAULT, SPACING_DEFAULT, SPACING_SMALL
 # ---------------------------------------------------------------------------
 
 class _FindWorker(SafeWorker):
-    finished = Signal(list, str)   # [Path, ...], mode
+    result_ready = Signal(list, str)   # [Path, ...], mode
 
     def __init__(self, folder: str, mode: str, recursive: bool) -> None:
         super().__init__()
@@ -39,7 +39,7 @@ class _FindWorker(SafeWorker):
             files = fm.find_single_images(recursive=self._recursive)
         else:
             files = fm.find_single_texts(recursive=self._recursive)
-        self.finished.emit(files, self._mode)
+        self.result_ready.emit(files, self._mode)
 
 
 # ---------------------------------------------------------------------------
@@ -72,20 +72,31 @@ class SingleFileTab(QWidget):
         top_bar.setSpacing(SPACING_SMALL)
 
         self.find_image_btn = QPushButton('단일 이미지 찾기')
+        self.find_image_btn.setProperty('accent', True)
+        self.find_image_btn.setToolTip('짝이 되는 .txt 캡션 파일이 없는 고아 이미지를 찾습니다.')
         self.find_text_btn  = QPushButton('단일 텍스트 찾기')
+        self.find_text_btn.setProperty('accent', True)
+        self.find_text_btn.setToolTip('짝이 되는 이미지 파일이 없는 고아 .txt 캡션을 찾습니다.')
         self.recursive_chk  = QCheckBox('하위 폴더 포함 검색')
+        self.recursive_chk.setToolTip('선택한 작업 폴더 아래의 모든 하위 폴더까지 함께 탐색합니다.')
 
         top_bar.addWidget(self.find_image_btn)
         top_bar.addWidget(self.find_text_btn)
         top_bar.addWidget(self.recursive_chk)
 
-        # ── 로그 ──────────────────────────────────────────────
+        # ── 진행 표시 & 로그 ──────────────────────────────────
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
         self.log_widget = LogWidget(show_controls=False)
 
         # ── 하단 액션 버튼 ────────────────────────────────────
         self.delete_btn = QPushButton('삭제')
         self.delete_btn.setProperty('danger', True)
+        self.delete_btn.setToolTip('찾은 단일 파일들을 디스크에서 삭제합니다. (확인 후 실행)')
         self.move_btn   = QPushButton('이동')
+        self.move_btn.setToolTip('찾은 단일 파일들을 지정한 폴더로 안전하게 이동합니다.')
         self.delete_btn.setEnabled(False)
         self.move_btn.setEnabled(False)
 
@@ -96,6 +107,7 @@ class SingleFileTab(QWidget):
         top_bar.addWidget(self.log_widget.copy_btn)
 
         root.addLayout(top_bar)
+        root.addWidget(self.progress_bar)
         root.addWidget(self.log_widget)
 
     def _connect_signals(self) -> None:
@@ -110,6 +122,10 @@ class SingleFileTab(QWidget):
 
     def set_folder(self, folder: str) -> None:
         self._folder = folder
+
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(3000)
 
     def get_settings(self) -> dict:
         return {'find_subdirs': self.recursive_chk.isChecked()}
@@ -131,8 +147,13 @@ class SingleFileTab(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.find_image_btn.setEnabled(not busy)
         self.find_text_btn.setEnabled(not busy)
+        self.progress_bar.setRange(0, 0 if busy else 1)
+        if not busy:
+            self.progress_bar.setValue(0)
 
     def _on_find(self, mode: str) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         if not self._check_folder():
             return
         self._found = []
@@ -141,7 +162,7 @@ class SingleFileTab(QWidget):
         self._set_busy(True)
 
         self._worker = _FindWorker(self._folder, mode, self.recursive_chk.isChecked())
-        self._worker.finished.connect(self._on_find_done)
+        self._worker.result_ready.connect(self._on_find_done)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 

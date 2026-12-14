@@ -8,6 +8,7 @@ UI에 의존하지 않는 순수 공통 유틸리티.
 from __future__ import annotations
 
 import math
+import os
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -17,8 +18,10 @@ from typing import Any, Callable, List, Tuple
 # 상수
 # ---------------------------------------------------------------------------
 
-# 지원하는 이미지 확장자
-IMAGE_EXTENSIONS: frozenset[str] = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.webp'})
+# 지원하는 이미지 확장자 (앱 전체에서 이 상수 하나를 공유한다)
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff',
+})
 
 # 텍스트(태그) 파일 확장자
 TEXT_EXTENSION: str = '.txt'
@@ -75,16 +78,34 @@ def get_paired_files(
         [(image_path, text_path), ...] — 전체 경로 기준 오름차순 정렬
     """
     folder = Path(folder_path)
-    if not folder.exists():
+    if not folder.is_dir():
         return []
 
-    files = folder.rglob("*") if recursive else folder.iterdir()
-    image_files = [f for f in files if f.is_file() and is_image_file(f)]
+    images: List[Path] = []
+    # (부모 경로, 소문자 stem) -> txt 경로. 대소문자 무관 매칭을 O(1)로 처리한다.
+    txt_map: dict = {}
+
+    def _visit(directory: str, names: List[str]) -> None:
+        for name in names:
+            ext = os.path.splitext(name)[1].lower()
+            if ext in IMAGE_EXTENSIONS:
+                images.append(Path(directory) / name)
+            elif ext == TEXT_EXTENSION:
+                key = (os.path.normcase(directory), os.path.splitext(name)[0].casefold())
+                txt_map.setdefault(key, Path(directory) / name)
+
+    if recursive:
+        for dirpath, _dirs, filenames in os.walk(folder):
+            _visit(dirpath, filenames)
+    else:
+        with os.scandir(folder) as it:
+            _visit(str(folder), [e.name for e in it if e.is_file()])
 
     paired: List[Tuple[Path, Path]] = []
-    for img in image_files:
-        txt = img.with_suffix(TEXT_EXTENSION)
-        if txt.exists():
+    for img in images:
+        key = (os.path.normcase(str(img.parent)), img.stem.casefold())
+        txt = txt_map.get(key)
+        if txt is not None:
             paired.append((img, txt))
 
     return sorted(paired, key=lambda x: str(x[0]))
@@ -110,10 +131,10 @@ def process_with_multicore(
     Returns:
         처리 결과 리스트
     """
-    if num_cores <= 1 or len(items) == 0:
+    if num_cores <= 1 or len(items) <= 1:
         return [func(item) for item in items]
 
-    with Pool(processes=num_cores) as pool:
+    with Pool(processes=min(num_cores, len(items))) as pool:
         return pool.map(func, items)
 
 
@@ -130,8 +151,10 @@ def format_file_size(size_bytes: int) -> str:
     """바이트 수를 사람이 읽기 쉬운 단위(B/KB/MB/GB …)로 변환"""
     if size_bytes == 0:
         return "0 B"
+    if size_bytes < 0:
+        return "-" + format_file_size(-size_bytes)
     units = ("B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB")
-    i = int(math.floor(math.log(size_bytes, 1024)))
+    i = min(int(math.floor(math.log(size_bytes, 1024))), len(units) - 1)
     p = math.pow(1024, i)
     return f"{round(size_bytes / p, 2)} {units[i]}"
 
@@ -160,7 +183,7 @@ def estimate_remaining_time(
         current_progress: 현재까지 진행된 양
         total_progress:   전체 작업량 (기본 100)
     """
-    if current_progress <= 0:
+    if current_progress <= 0 or total_progress <= 0:
         return "계산 중..."
 
     elapsed = time.time() - start_time
@@ -191,12 +214,15 @@ class RateLimiter:
     """
 
     def __init__(self, max_calls_per_second: float) -> None:
+        if max_calls_per_second <= 0:
+            raise ValueError("max_calls_per_second must be positive")
         self._min_interval = 1.0 / max_calls_per_second
-        self._last_call: float = 0.0
+        self._last_call: float = float('-inf')
 
     def is_allowed(self) -> bool:
         """지금 호출해도 되는지 여부를 반환하고, 허용 시 타임스탬프를 갱신한다."""
-        now = time.time()
+        # 시스템 시계 변경에 영향받지 않도록 단조 시계를 사용한다.
+        now = time.monotonic()
         if now - self._last_call >= self._min_interval:
             self._last_call = now
             return True

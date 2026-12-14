@@ -7,7 +7,7 @@ image/file_utils.py
   - 디렉터리 스캔 (특정 확장자 필터)
   - 파일 접근 권한 확인
   - 출력 파일 경로 생성 (일반 모드 / 입력폴더 출력 모드)
-  - 파일 충돌 처리 (skip / overwrite / rename)
+  - 파일 충돌 처리 (skip / overwrite / rename), 배치 내 중복 예약
   - 파일 상세 정보 조회
   - 파일 백업 생성
 """
@@ -15,9 +15,9 @@ image/file_utils.py
 from __future__ import annotations
 
 import os
-import pathlib
+import re
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 # ---------------------------------------------------------------------------
@@ -34,14 +34,12 @@ def scan_directory(
 
     Args:
         directory_path: 검색할 루트 디렉터리
-        extensions:     허용 확장자 목록 (예: ['.jpg', '.png'])
+        extensions:     허용 확장자 목록 (예: ['.jpg', 'png'])
         include_subdirs: True 이면 하위 폴더도 재귀 탐색
 
     Returns:
-        조건에 맞는 파일 경로 목록 (절대경로)
+        조건에 맞는 파일 경로 목록 (입력 경로 기준)
     """
-    # 호출부/구버전 설정에 따라 '.png' 또는 'png'가 모두 들어올 수 있다.
-    # pathlib.Path.suffix()는 항상 점을 포함하므로 내부 비교 형식을 통일한다.
     allowed = {
         f'.{str(ext).lower().lstrip(".")}'
         for ext in extensions
@@ -53,13 +51,17 @@ def scan_directory(
         if include_subdirs:
             for root, _, files in os.walk(directory_path):
                 for name in files:
-                    if pathlib.Path(name).suffix.lower() in allowed:
+                    if os.path.splitext(name)[1].lower() in allowed:
                         found.append(os.path.join(root, name))
         else:
-            for name in os.listdir(directory_path):
-                full = os.path.join(directory_path, name)
-                if os.path.isfile(full) and pathlib.Path(name).suffix.lower() in allowed:
-                    found.append(full)
+            with os.scandir(directory_path) as it:
+                for entry in it:
+                    try:
+                        if (os.path.splitext(entry.name)[1].lower() in allowed
+                                and entry.is_file()):
+                            found.append(entry.path)
+                    except OSError:
+                        continue
     except FileNotFoundError:
         pass
     except PermissionError:
@@ -74,10 +76,10 @@ def scan_directory(
 
 def validate_file_access(file_path: str, mode: str = 'r') -> bool:
     """
-    파일(또는 디렉터리)에 대한 읽기/쓰기 권한을 확인한다.
+    파일(또는 디렉터리)의 읽기/쓰기 권한을 확인한다.
 
     Args:
-        file_path: 확인할 파일 경로
+        file_path: 확인할 경로
         mode:      'r' (읽기) | 'w' (쓰기)
 
     Returns:
@@ -87,11 +89,37 @@ def validate_file_access(file_path: str, mode: str = 'r') -> bool:
         if mode == 'r':
             return os.access(file_path, os.R_OK)
         if mode == 'w':
-            parent = os.path.dirname(file_path) or '.'
-            return os.access(parent, os.W_OK)
+            if os.path.isdir(file_path):
+                return os.access(file_path, os.W_OK)
+            # 아직 없는 경로: 가장 가까운 기존 상위 디렉터리를 확인한다.
+            current = os.path.dirname(os.path.abspath(file_path))
+            while current and not os.path.exists(current):
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+            return bool(current) and os.access(current, os.W_OK)
     except Exception:
         pass
     return False
+
+
+# ---------------------------------------------------------------------------
+# 파일명 정리
+# ---------------------------------------------------------------------------
+
+_ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_filename(name: str, fallback: str) -> str:
+    """
+    파일명으로 쓸 수 없는 문자를 '_' 로 치환하고 경로 요소를 제거한다.
+    결과가 비면 fallback 을 반환한다.
+    """
+    base = os.path.basename(str(name).replace('\\', '/').rstrip('/'))
+    base = _ILLEGAL_CHARS.sub('_', base)
+    base = base.rstrip('. ')
+    return base if base else fallback
 
 
 # ---------------------------------------------------------------------------
@@ -110,21 +138,21 @@ def generate_output_filename(
     Args:
         input_path:     원본 파일 경로
         output_dir:     출력 디렉터리
-        target_format:  저장 포맷 (예: 'png', 'webp')
-        naming_pattern: 파일명 패턴. {original_name} / {ext} 치환 지원
+        target_format:  대상 포맷 (예: 'png', 'webp')
+        naming_pattern: 파일명 패턴. {original_name} / {ext} 치환 지원.
 
     Returns:
         최종 출력 파일 경로 문자열
     """
-    original_name = pathlib.Path(input_path).stem
+    original_name = os.path.splitext(os.path.basename(input_path))[0]
     ext = target_format.lower().lstrip('.')
+    fallback = f"{original_name}_converted"
     try:
         new_name = naming_pattern.format(original_name=original_name, ext=ext)
-    except (KeyError, ValueError):
-        new_name = f"{original_name}_converted"
+    except (KeyError, ValueError, IndexError, AttributeError):
+        new_name = fallback
 
-    # Path Traversal 방지
-    safe_name = os.path.basename(new_name)
+    safe_name = _sanitize_filename(new_name, fallback)
     return os.path.join(output_dir, f"{safe_name}.{ext}")
 
 
@@ -135,37 +163,43 @@ def generate_output_filename_to_input(
 ) -> str:
     """
     출력 폴더 = 입력 파일 폴더 모드에서 출력 파일 경로를 생성한다.
-
-    Args:
-        input_path:     원본 파일 경로
-        target_format:  저장 포맷
-        naming_pattern: 파일명 패턴
-
-    Returns:
-        최종 출력 파일 경로 문자열
     """
-    p = pathlib.Path(input_path)
-    original_name = p.stem
+    parent = os.path.dirname(input_path)
+    original_name = os.path.splitext(os.path.basename(input_path))[0]
     ext = target_format.lower().lstrip('.')
     try:
         new_name = naming_pattern.format(original_name=original_name, ext=ext)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, IndexError, AttributeError):
         new_name = original_name
 
-    safe_name = os.path.basename(new_name)
-    return str(p.parent / f"{safe_name}.{ext}")
+    safe_name = _sanitize_filename(new_name, original_name)
+    return os.path.join(parent, f"{safe_name}.{ext}")
 
 
 # ---------------------------------------------------------------------------
 # 파일 충돌 처리
 # ---------------------------------------------------------------------------
 
+def _first_free_path(output_path: str, reserved: Optional[Set[str]] = None) -> str:
+    """base_1, base_2 ... 중 디스크/예약 집합 어디에도 없는 첫 경로를 반환한다."""
+    base, ext = os.path.splitext(output_path)
+    counter = 1
+    while True:
+        candidate = f"{base}_{counter}{ext}"
+        if not os.path.exists(candidate) and (
+            reserved is None
+            or os.path.normcase(os.path.abspath(candidate)) not in reserved
+        ):
+            return candidate
+        counter += 1
+
+
 def handle_file_conflicts(
     output_path: str,
     policy: str = 'rename',
 ) -> Optional[str]:
     """
-    출력 폴더가 다른 일반 모드의 파일 충돌을 처리한다.
+    단일 파일 충돌 처리.
 
     Args:
         output_path: 원하는 출력 파일 경로
@@ -178,15 +212,7 @@ def handle_file_conflicts(
         return output_path
     if policy == 'skip':
         return None
-
-    # rename: _1, _2, … 접미사
-    base, ext = os.path.splitext(output_path)
-    counter = 1
-    while True:
-        candidate = f"{base}_{counter}{ext}"
-        if not os.path.exists(candidate):
-            return candidate
-        counter += 1
+    return _first_free_path(output_path)
 
 
 def handle_file_conflicts_for_input(
@@ -194,29 +220,46 @@ def handle_file_conflicts_for_input(
     policy: str = 'rename',
 ) -> Optional[str]:
     """
-    출력 폴더 = 입력 폴더 모드의 파일 충돌을 처리한다.
-    handle_file_conflicts 와 동일한 로직이나 별도 함수로 유지해
-    호출부에서 맥락을 명확히 구분한다.
-
-    Args:
-        output_path: 원하는 출력 파일 경로
-        policy:      'skip' | 'overwrite' | 'rename'
-
-    Returns:
-        사용할 최종 경로. policy='skip' 이고 파일이 이미 존재하면 None.
+    출력 폴더 = 입력 폴더 모드의 충돌 처리. (handle_file_conflicts 와 동일 로직)
     """
     if not os.path.exists(output_path) or policy == 'overwrite':
         return output_path
     if policy == 'skip':
         return None
+    return _first_free_path(output_path)
 
-    base, ext = os.path.splitext(output_path)
-    counter = 1
-    while True:
-        candidate = f"{base}_{counter}{ext}"
-        if not os.path.exists(candidate):
-            return candidate
-        counter += 1
+
+def reserve_output_path(
+    output_path: str,
+    policy: str,
+    reserved: Set[str],
+) -> Optional[str]:
+    """
+    배치 변환용 출력 경로 예약. 한 배치 안에서 두 입력이 같은 출력으로
+    향하지 않도록 reserved 집합(normcase(abspath) 키)을 갱신한다.
+
+    Args:
+        output_path: 원하는 출력 경로
+        policy:      'skip' | 'overwrite' | 'rename'
+        reserved:    이미 예약된 경로 키 집합 (in-place 갱신)
+
+    Returns:
+        예약된 최종 경로, skip 정책으로 건너뛰어야 하면 None.
+    """
+    key = os.path.normcase(os.path.abspath(output_path))
+    exists = os.path.exists(output_path)
+
+    if key not in reserved and (not exists or policy == 'overwrite'):
+        reserved.add(key)
+        return output_path
+
+    if policy == 'skip':
+        return None
+
+    # rename (또는 이미 예약된 경로에 대한 overwrite): 번호 붙이기
+    candidate = _first_free_path(output_path, reserved)
+    reserved.add(os.path.normcase(os.path.abspath(candidate)))
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +292,8 @@ def create_backup(
     backup_dir: Optional[str] = None,
 ) -> Optional[str]:
     """
-    파일 백업을 생성한다.
+    파일 백업을 생성한다. 기존 백업은 절대 덮어쓰지 않는다
+    (_1, _2 ... 번호를 붙인다).
 
     Args:
         file_path:  백업할 원본 파일
@@ -261,14 +305,22 @@ def create_backup(
     if not os.path.exists(file_path):
         return None
 
-    if backup_dir:
-        os.makedirs(backup_dir, exist_ok=True)
-        backup_path = os.path.join(backup_dir, os.path.basename(file_path))
-    else:
-        backup_path = file_path + '.bak'
-
     try:
-        shutil.copy2(file_path, backup_path)
-        return backup_path
+        if backup_dir:
+            os.makedirs(backup_dir, exist_ok=True)
+            backup_path = os.path.join(backup_dir, os.path.basename(file_path))
+            base, ext = os.path.splitext(backup_path)
+        else:
+            backup_path = file_path + '.bak'
+            base, ext = backup_path, ''
+
+        counter = 0
+        candidate = backup_path
+        while os.path.exists(candidate):
+            counter += 1
+            candidate = f"{base}_{counter}{ext}"
+
+        shutil.copy2(file_path, candidate)
+        return candidate
     except Exception:
         return None

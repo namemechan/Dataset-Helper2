@@ -21,7 +21,7 @@ from PySide6.QtWidgets    import QApplication
 
 from utils.settings import ensure_data_dirs, LOG_DIR
 from utils.logger   import logger
-from ui.styles      import build_qss
+from ui.styles      import AppProxyStyle, build_qss
 from ui.themes      import get_theme
 from ui.constants    import set_theme, INITIAL_THEME_NAME
 from ui.main_window import MainWindow
@@ -42,6 +42,8 @@ def main() -> None:
 
     # QApplication 생성
     app = QApplication(sys.argv)
+    app.setStyle(AppProxyStyle())
+    app.setProperty('_has_app_proxy_style', True)
     app.setApplicationName('dataset-helper')
     app.setApplicationDisplayName('dataset-helper')
 

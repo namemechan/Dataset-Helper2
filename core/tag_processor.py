@@ -6,13 +6,13 @@ core/tag_processor.py
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from utils.common import PERSON_COUNT_TAGS, process_with_multicore
+from utils.common import PERSON_COUNT_TAGS
 from utils.settings import UNDO_DIR
 
 
@@ -36,19 +36,27 @@ class TagProcessor:
 
         UNDO_DIR.mkdir(parents=True, exist_ok=True)
 
-        timestamp     = datetime.now().strftime('%Y%m%d_%H%M%S')
-        undo_path     = UNDO_DIR / f"undo_tag_{timestamp}.json"
+        now       = datetime.now()
+        timestamp = now.strftime('%Y%m%d_%H%M%S_%f')
 
         undo_data = {
             'type':        'tag',
-            'folder_path': str(Path(folder_path).absolute()),
-            'timestamp':   datetime.now().isoformat(),
+            'folder_path': str(Path(folder_path).resolve()),
+            'timestamp':   now.isoformat(),
             'history':     tag_history,
         }
 
         try:
-            with undo_path.open('w', encoding='utf-8') as f:
-                json.dump(undo_data, f, ensure_ascii=False, indent=2)
+            counter = 0
+            while True:
+                suffix    = '' if counter == 0 else f'_{counter}'
+                undo_path = UNDO_DIR / f"undo_tag_{timestamp}{suffix}.json"
+                try:
+                    with undo_path.open('x', encoding='utf-8') as f:
+                        json.dump(undo_data, f, ensure_ascii=False, indent=2)
+                    break
+                except FileExistsError:
+                    counter += 1
         except Exception as e:
             print(f"태그 실행 취소 파일 저장 실패: {e}")
 
@@ -64,20 +72,23 @@ class TagProcessor:
             return 0, 0, ["실행 취소 폴더가 없습니다."]
 
         files        = sorted(UNDO_DIR.glob('undo_tag_*.json'), reverse=True)
-        current_path = Path(folder_path).absolute()
+        current_path = Path(folder_path).resolve()
         target_file: Optional[Path] = None
+        data: Optional[Dict]        = None
 
         for file_path in files:
             try:
                 with file_path.open('r', encoding='utf-8') as f:
-                    data = json.load(f)
-                if Path(data.get('folder_path', '')) == current_path:
+                    candidate = json.load(f)
+                recorded = candidate.get('folder_path', '')
+                if recorded and Path(recorded).resolve() == current_path:
                     target_file = file_path
+                    data = candidate
                     break
             except Exception:
                 continue
 
-        if not target_file:
+        if not target_file or data is None:
             return 0, 0, ["실행 취소할 태그 작업 내역이 없습니다."]
 
         success = 0
@@ -85,28 +96,30 @@ class TagProcessor:
         logs: List[str] = []
 
         try:
-            with target_file.open('r', encoding='utf-8') as f:
-                data = json.load(f)
-
             history = data.get('history', [])
-            folder  = Path(folder_path)
+            folder  = Path(folder_path).resolve()
 
             for item in history:
                 rel_path         = item['file']
                 original_content = item['content']
-                file_path        = folder / rel_path
+                p_rel            = Path(rel_path)
+                file_path        = p_rel if p_rel.is_absolute() else (folder / p_rel)
 
                 try:
                     file_path.parent.mkdir(parents=True, exist_ok=True)
-                    file_path.write_text(original_content, encoding='utf-8')
+                    with file_path.open('w', encoding='utf-8', newline='') as f:
+                        f.write(original_content)
                     success += 1
                     logs.append(f"복구: {rel_path}")
                 except Exception as e:
                     logs.append(f"오류 {rel_path}: {e}")
                     fail += 1
 
-            target_file.unlink()
-            logs.append(f"실행 취소 파일 삭제됨: {target_file.name}")
+            if fail == 0:
+                target_file.unlink()
+                logs.append(f"실행 취소 파일 삭제됨: {target_file.name}")
+            else:
+                logs.append('복구 실패 항목이 있어 실행 취소 내역을 유지합니다.')
 
         except Exception as e:
             return 0, 0, [f"실행 취소 중 치명적 오류: {e}"]
@@ -198,7 +211,7 @@ class TagProcessor:
 
         # ── 0. 누락된 인원수 태그 주입 ─────────────────────────
         if options.get('use_missing_tag'):
-            if not any(t in tags for t in PERSON_COUNT_TAGS):
+            if not any(t in PERSON_COUNT_TAGS for t in tags):
                 gender = options.get('missing_gender', 'girl')
                 count  = options.get('missing_count', '1')
                 if count == '6+':
@@ -254,6 +267,7 @@ class TagProcessor:
             csv_mode    = options.get('csv_mode', 'add')
             csv_input   = options.get('csv_input_text', '')
             csv_add_pos = options.get('csv_add_pos', 'prefix')
+            csv_replace_seq = TagProcessor.parse_tags(csv_input) if csv_mode == 'replace' else []
 
             new_tags_list: List[str] = []
             csv_changes_count = 0
@@ -263,13 +277,21 @@ class TagProcessor:
                 normalized_tag = tag.lower().replace('_', ' ')
 
                 if normalized_tag in csv_tags:
-                    csv_changes_count += 1
                     if csv_mode == 'add':
+                        if not csv_input:
+                            new_tags_list.append(tag)
+                            continue
+                        csv_changes_count += 1
                         processed_tag = (csv_input + tag) if csv_add_pos == 'prefix' else (tag + csv_input)
                         new_tags_list.append(processed_tag)
                     elif csv_mode == 'replace':
-                        new_tags_list.append(csv_input)
+                        if not csv_replace_seq:
+                            new_tags_list.append(tag)
+                            continue
+                        csv_changes_count += 1
+                        new_tags_list.extend(csv_replace_seq)
                     elif csv_mode == 'delete':
+                        csv_changes_count += 1
                         continue  # 추가하지 않음 (삭제)
                     else:
                         new_tags_list.append(tag)
@@ -318,6 +340,7 @@ class TagProcessor:
 
             person_group.sort()
             front_tags = person_group + solo_group + custom_group
+            did_move = (front_tags + other_group) != tags
 
             if options.get('use_add') and options.get('add_tags'):
                 should_add = True
@@ -335,6 +358,7 @@ class TagProcessor:
             new_order = front_tags + other_group
             if new_order != tags:
                 tags = new_order
+            if did_move:
                 moved_info = (
                     (['인원수'] if person_group else [])
                     + (['solo'] if solo_group else [])
@@ -377,10 +401,17 @@ class TagProcessor:
             changed_count = 0
             for tag in tags:
                 escaped = []
-                for index, char in enumerate(tag):
-                    if char in '()' and (index == 0 or tag[index - 1] != '\\'):
-                        escaped.append('\\')
-                        changed_count += 1
+                bs_count = 0
+                for char in tag:
+                    if char in '()':
+                        if bs_count % 2 == 0:
+                            escaped.append('\\')
+                            changed_count += 1
+                        bs_count = 0
+                    elif char == '\\':
+                        bs_count += 1
+                    else:
+                        bs_count = 0
                     escaped.append(char)
                 updated_tags.append(''.join(escaped))
             if changed_count:
@@ -394,6 +425,41 @@ class TagProcessor:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _compute_new_content(original_content: str, options: Dict) -> Tuple[str, List[str]]:
+        """원본 줄끝 개행을 보존하면서 process_tags_logic 결과를 계산한다."""
+        new_body, changes = TagProcessor.process_tags_logic(original_content, options)
+        if not options.get('use_newline_process'):
+            ending = (
+                '\r\n' if original_content.endswith('\r\n')
+                else ('\n' if original_content.endswith('\n')
+                      else ('\r' if original_content.endswith('\r') else ''))
+            )
+            if ending and new_body and not new_body.endswith(('\n', '\r')):
+                new_body += ending
+        return new_body, changes
+
+    @staticmethod
+    def _process_single_file_ex(
+        file_path: Path,
+        options: Dict,
+    ) -> Tuple[bool, bool, str, List[str], str]:
+        """내부용: (is_changed, is_error, log_message, changes, original_content)."""
+        try:
+            with file_path.open('r', encoding='utf-8-sig', newline='') as f:
+                content = f.read()
+            new_content, changes = TagProcessor._compute_new_content(content, options)
+
+            if new_content != content:
+                with file_path.open('w', encoding='utf-8', newline='') as f:
+                    f.write(new_content)
+                summary = ' / '.join(changes) if changes else '형식 정리'
+                return True, False, f"변경됨: {file_path.name} | {summary}", changes, content
+            return False, False, f"변경 없음: {file_path.name}", [], ''
+
+        except Exception as e:
+            return False, True, f"오류: {file_path.name} - {e}", [], ''
+
+    @staticmethod
     def process_single_file(
         file_path: Path,
         options: Dict,
@@ -405,12 +471,15 @@ class TagProcessor:
             (is_changed, log_message, changes, original_content)
         """
         try:
-            content     = file_path.read_text(encoding='utf-8').strip()
-            new_content, changes = TagProcessor.process_tags_logic(content, options)
+            with file_path.open('r', encoding='utf-8-sig', newline='') as f:
+                content = f.read()
+            new_content, changes = TagProcessor._compute_new_content(content, options)
 
             if new_content != content:
-                file_path.write_text(new_content, encoding='utf-8')
-                return True, f"변경됨: {file_path.name} | {' / '.join(changes)}", changes, content
+                with file_path.open('w', encoding='utf-8', newline='') as f:
+                    f.write(new_content)
+                summary = ' / '.join(changes) if changes else '형식 정리'
+                return True, f"변경됨: {file_path.name} | {summary}", changes, content
             return False, f"변경 없음: {file_path.name}", [], content
 
         except Exception as e:
@@ -429,40 +498,36 @@ class TagProcessor:
     ) -> Tuple[int, int, List[str]]:
         """
         텍스트 파일 목록에 태그 처리를 일괄 적용한다.
-
-        Args:
-            text_files:  처리할 .txt 파일 경로 목록
-            options:     처리 옵션
-            num_cores:   사용할 코어 수
-            folder_path: 실행 취소용 기준 폴더 경로
-
-        Returns:
-            (성공 수, 실패 수, 로그 메시지 리스트)
         """
         if not text_files:
             return 0, 0, ["처리할 파일이 없습니다."]
 
-        worker  = partial(TagProcessor.process_single_file, options=options)
-        results = process_with_multicore(worker, text_files, num_cores)
+        if num_cores > 1 and len(text_files) > 1:
+            workers = min(num_cores, len(text_files))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(lambda p: TagProcessor._process_single_file_ex(p, options), text_files))
+        else:
+            results = [TagProcessor._process_single_file_ex(p, options) for p in text_files]
 
         success       = 0
         fail          = 0
         logs: List[str]         = []
         tag_history: List[Dict] = []
-        root_path = Path(folder_path).absolute() if folder_path else None
+        root_path = Path(folder_path).resolve() if folder_path else None
 
-        for i, (is_changed, log_msg, _, original_content) in enumerate(results):
+        for i, (is_changed, is_error, log_msg, _, original_content) in enumerate(results):
             logs.append(log_msg)
-            if is_changed:
+            if is_error:
+                fail += 1
+            elif is_changed:
                 success += 1
                 if root_path:
+                    resolved_file = text_files[i].resolve()
                     try:
-                        rel = str(text_files[i].absolute().relative_to(root_path))
+                        rel = str(resolved_file.relative_to(root_path))
                     except ValueError:
-                        rel = text_files[i].name
+                        rel = str(resolved_file)
                     tag_history.append({'file': rel, 'content': original_content})
-            elif '오류' in log_msg:
-                fail += 1
 
         if tag_history and folder_path:
             TagProcessor.save_undo_info(folder_path, tag_history)
@@ -485,17 +550,17 @@ class TagProcessor:
 
         op_summary: List[str] = []
         if options.get('use_replace'):
-            op_summary.append(f"[치환] {options['replace_find']} -> {options['replace_with']}")
+            op_summary.append(f"[치환] {options.get('replace_find', '')} -> {options.get('replace_with', '')}")
         if options.get('use_delete'):
             suffix = ' (조건부)' if options.get('use_conditional_delete') else ''
-            op_summary.append(f"[삭제] {len(options['delete_tags'])}개 태그{suffix}")
+            op_summary.append(f"[삭제] {len(options.get('delete_tags', []))}개 태그{suffix}")
         if options.get('use_move_person'):
             op_summary.append("[이동] 인원수 태그")
         if options.get('use_move_custom'):
-            op_summary.append(f"[이동] 사용자 지정 {len(options['move_custom_tags'])}개 태그")
+            op_summary.append(f"[이동] 사용자 지정 {len(options.get('move_custom_tags', []))}개 태그")
         if options.get('use_add'):
             suffix = ' (조건부)' if options.get('use_conditional_add') else ''
-            op_summary.append(f"[추가] {options['add_tags']}{suffix}")
+            op_summary.append(f"[추가] {options.get('add_tags', '')}{suffix}")
         if options.get('replace_underscore_space'):
             op_summary.append('[문자 정리] 언더바를 공백으로 치환')
         if options.get('escape_parentheses'):
@@ -509,17 +574,20 @@ class TagProcessor:
 
         for file_path in text_files:
             try:
-                content     = file_path.read_text(encoding='utf-8').strip()
-                new_content, changes = TagProcessor.process_tags_logic(content, options)
+                with file_path.open('r', encoding='utf-8-sig', newline='') as f:
+                    content = f.read()
+                new_content, changes = TagProcessor._compute_new_content(content, options)
 
-                if changes:
+                if new_content != content:
                     processed_count += 1
                     if count < preview_count:
                         preview.append(f"📄 {file_path.name}")
-                        for ch in changes:
+                        for ch in (changes or ['형식 정리']):
                             preview.append(f"  └ {ch}")
-                        short_orig = (content[:60] + '...') if len(content) > 60 else content
-                        short_new  = (new_content[:60] + '...') if len(new_content) > 60 else new_content
+                        c_disp = content.strip()
+                        n_disp = new_content.strip()
+                        short_orig = (c_disp[:60] + '...') if len(c_disp) > 60 else c_disp
+                        short_new  = (n_disp[:60] + '...') if len(n_disp) > 60 else n_disp
                         preview.append(f"  [전] {short_orig}")
                         preview.append(f"  [후] {short_new}")
                         preview.append('')

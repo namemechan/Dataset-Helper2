@@ -12,17 +12,22 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import re
 import shutil
-import statistics
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
-from utils.common import is_image_file, TEXT_EXTENSION, process_with_multicore
+from utils.common import (
+    IMAGE_EXTENSIONS,
+    TEXT_EXTENSION,
+    is_image_file,
+    process_with_multicore,
+)
 from utils.settings import DATA_DIR
 
 # 대용량 이미지 처리 시 경고 방지
@@ -46,6 +51,23 @@ class DatasetAnalyzer:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _best_bucket_index(orig_ar: float, bucket_ars: List[float]) -> int:
+        """kohya-ss 기준: 로그 종횡비 차이 |log(orig_ar / b_ar)| 를 최소화하는 버킷 인덱스."""
+        best_idx = 0
+        best_err = float('inf')
+        for idx, b_ar in enumerate(bucket_ars):
+            err = abs(math.log(orig_ar / b_ar))
+            if err < best_err:
+                best_err = err
+                best_idx = idx
+        return best_idx
+
+    @staticmethod
+    def _is_ar_mismatch(orig_ar: float, b_ar: float, threshold: float = 1.3) -> bool:
+        """가로/세로 대칭 비율 오차가 threshold(기본 1.3배)를 넘는지 확인한다."""
+        return max(orig_ar / b_ar, b_ar / orig_ar) > threshold
+
+    @staticmethod
     def make_buckets(
         target_res: int,
         min_res:    int,
@@ -57,6 +79,11 @@ class DatasetAnalyzer:
 
         target_res² 면적을 유지할 수 있는 유효한 해상도 조합만 생성한다.
         """
+        steps = max(1, int(steps))
+        min_res = max(1, int(min_res))
+        max_res = max(min_res, int(max_res))
+        target_res = max(1, int(target_res))
+
         target_area = target_res * target_res
         buckets: set = {(target_res, target_res)}
 
@@ -77,11 +104,50 @@ class DatasetAnalyzer:
         max_res:    int = 2048,
         target_res: int = 1024,
     ) -> Tuple[int, int]:
-        """이미지 해상도에 가장 가까운 비율의 버킷을 반환한다."""
-        buckets   = DatasetAnalyzer.make_buckets(target_res, min_res, max_res, steps)
-        orig_ratio = width / height
-        best       = min(buckets, key=lambda b: abs(orig_ratio - b[0] / b[1]))
-        return best
+        """이미지 해상도에 가장 가까운 로그 비율의 버킷을 반환한다."""
+        if width <= 0 or height <= 0:
+            return (max(1, int(target_res)), max(1, int(target_res)))
+        buckets    = DatasetAnalyzer.make_buckets(target_res, min_res, max_res, steps)
+        bucket_ars = [bw / bh for bw, bh in buckets]
+        idx        = DatasetAnalyzer._best_bucket_index(width / height, bucket_ars)
+        return buckets[idx]
+
+    @staticmethod
+    def rebucketize_with_mismatches(
+        dims:        List[Tuple[int, int]],
+        steps:       int,
+        min_res:     int,
+        max_res:     int,
+        target_res:  int = 1024,
+        folder_path: str = '',
+        image_names: Optional[List[str]] = None,
+    ) -> Tuple[Dict[str, int], List[Dict]]:
+        """이미지 해상도 리스트로 버킷 분포와 종횡비 미스매치 목록을 함께 계산한다."""
+        new_buckets: Dict[str, int] = defaultdict(int)
+        mismatches: List[Dict]      = []
+        bucket_list = DatasetAnalyzer.make_buckets(target_res, min_res, max_res, steps)
+        bucket_ars  = [bw / bh for bw, bh in bucket_list]
+
+        for i, (w, h) in enumerate(dims):
+            if w <= 0 or h <= 0:
+                continue
+            orig_ar  = w / h
+            best_idx = DatasetAnalyzer._best_bucket_index(orig_ar, bucket_ars)
+            bw, bh   = bucket_list[best_idx]
+            b_ar     = bucket_ars[best_idx]
+            new_buckets[f"{bw}x{bh}"] += 1
+            if DatasetAnalyzer._is_ar_mismatch(orig_ar, b_ar):
+                fname = image_names[i] if (image_names and i < len(image_names)) else '(계산 갱신됨)'
+                mismatches.append({
+                    'file_name':   fname,
+                    'resolution':  f"{w}x{h}",
+                    'orig_ar':     round(orig_ar, 3),
+                    'bucket_ar':   round(b_ar, 3),
+                    'bucket_res':  f"{bw}x{bh}",
+                    'folder_path': folder_path,
+                })
+
+        return dict(new_buckets), mismatches
 
     @staticmethod
     def rebucketize(
@@ -92,18 +158,10 @@ class DatasetAnalyzer:
         target_res: int = 1024,
     ) -> Dict[str, int]:
         """이미지 해상도 리스트를 새로운 설정으로 버킷 분포를 다시 계산한다."""
-        new_buckets: Dict[str, int] = defaultdict(int)
-        bucket_list = DatasetAnalyzer.make_buckets(target_res, min_res, max_res, steps)
-        bucket_ars  = [bw / bh for bw, bh in bucket_list]
-
-        for w, h in dims:
-            orig_ar  = w / h
-            diffs    = [abs(orig_ar - b_ar) for b_ar in bucket_ars]
-            best_idx = diffs.index(min(diffs))
-            bw, bh   = bucket_list[best_idx]
-            new_buckets[f"{bw}x{bh}"] += 1
-
-        return dict(new_buckets)
+        buckets, _ = DatasetAnalyzer.rebucketize_with_mismatches(
+            dims, steps, min_res, max_res, target_res,
+        )
+        return buckets
 
     # ------------------------------------------------------------------
     # 폴더 분석 워커
@@ -122,10 +180,11 @@ class DatasetAnalyzer:
         bucket_list = DatasetAnalyzer.make_buckets(target_res, min_res, max_res, steps)
         bucket_ars  = [bw / bh for bw, bh in bucket_list]
 
-        images_in_folder: List[Path]  = []
-        buckets:          Dict[str, int] = defaultdict(int)
+        images_in_folder: List[Path]            = []
+        image_names:      List[str]             = []
+        buckets:          Dict[str, int]        = defaultdict(int)
         image_dims:       List[Tuple[int, int]] = []
-        mismatches:       List[Dict]    = []
+        mismatches:       List[Dict]            = []
 
         try:
             for entry in os.scandir(path):
@@ -139,16 +198,18 @@ class DatasetAnalyzer:
                 try:
                     with Image.open(file_path) as img:
                         w, h = img.size
+                    if w <= 0 or h <= 0:
+                        continue
 
                     image_dims.append((w, h))
+                    image_names.append(file_path.name)
                     orig_ar  = w / h
-                    diffs    = [abs(orig_ar - b_ar) for b_ar in bucket_ars]
-                    best_idx = diffs.index(min(diffs))
+                    best_idx = DatasetAnalyzer._best_bucket_index(orig_ar, bucket_ars)
                     bw, bh   = bucket_list[best_idx]
                     b_ar     = bucket_ars[best_idx]
 
-                    # 종횡비 미스매치 감지 (30% 이상 차이)
-                    if abs(orig_ar - b_ar) / b_ar > 0.3:
+                    # 종횡비 미스매치 감지 (대칭 비율 1.3배 초과)
+                    if DatasetAnalyzer._is_ar_mismatch(orig_ar, b_ar):
                         mismatches.append({
                             'file_name':   file_path.name,
                             'resolution':  f"{w}x{h}",
@@ -171,6 +232,7 @@ class DatasetAnalyzer:
             'count':       len(images_in_folder),
             'buckets':     dict(buckets),
             'image_dims':  image_dims,
+            'image_names': image_names,
             'mismatches':  mismatches,
         }
 
@@ -185,7 +247,7 @@ class DatasetAnalyzer:
     ) -> List[Dict]:
         """루트 경로 아래의 폴더들을 분석해 결과 목록을 반환한다."""
         root = Path(root_path)
-        if not root.exists():
+        if not root.is_dir():
             return []
 
         def is_leaf_dir(p: Path) -> bool:
@@ -194,22 +256,15 @@ class DatasetAnalyzer:
             except Exception:
                 return True
 
-        target_folders: List[Path] = []
+        target_folders: List[Path] = [root]
         if recursive:
             for p in root.rglob('*'):
-                if not p.is_dir():
-                    continue
-                if include_empty:
-                    if is_leaf_dir(p):
-                        target_folders.append(p)
-                else:
+                if p.is_dir():
                     target_folders.append(p)
-        else:
-            target_folders.append(root)
-            if include_empty:
-                for p in root.iterdir():
-                    if p.is_dir() and is_leaf_dir(p):
-                        target_folders.append(p)
+        elif include_empty:
+            for p in root.iterdir():
+                if p.is_dir() and is_leaf_dir(p):
+                    target_folders.append(p)
 
         target_folders = sorted(set(target_folders))
 
@@ -224,7 +279,12 @@ class DatasetAnalyzer:
             num_cores,
         )
 
-        if not include_empty:
+        if include_empty:
+            results = [
+                r for r in results
+                if r['count'] > 0 or is_leaf_dir(Path(r['folder_path']))
+            ]
+        else:
             results = [r for r in results if r['count'] > 0]
 
         return results
@@ -238,52 +298,10 @@ class DatasetAnalyzer:
         folders:     List[Dict],
         batch_total: int,
     ) -> List[int]:
-        """C+B 혼합 방식: 전체 폴더의 스텝 균형을 잡은 뒤 낭비율을 최소화하는 리핏을 산출한다."""
-        if not folders:
-            return []
-        if batch_total <= 0:
-            return [1] * len(folders)
+        """Delegate to the analyzer's current step-balanced repeat recommendation."""
+        from core.repeat_algorithms import calculate_recommend_repeats
 
-        # 1단계: 리핏 1 기준 각 폴더의 기본 스텝 계산
-        base_steps = [
-            DatasetAnalyzer.calculate_waste(f['buckets'], 1, batch_total)[2]
-            for f in folders
-        ]
-
-        # 2단계: 목표 스텝 (유효값의 중앙값)
-        valid_steps = [s for s in base_steps if s > 0]
-        if not valid_steps:
-            return [1] * len(folders)
-        target_step = statistics.median(valid_steps)
-
-        results: List[int] = []
-        for i, f in enumerate(folders):
-            bs = base_steps[i]
-            if bs <= 0:
-                results.append(1)
-                continue
-
-            approx_r    = target_step / bs
-            target_r    = max(1, round(approx_r))
-            search_range = max(2, int(target_r * 0.25))
-            start_r     = max(1, target_r - search_range)
-            end_r       = target_r + search_range
-
-            best_r   = target_r
-            min_waste = float('inf')
-
-            for r in range(start_r, end_r + 1):
-                _, waste_rate, _ = DatasetAnalyzer.calculate_waste(f['buckets'], r, batch_total)
-                if waste_rate < min_waste:
-                    min_waste = waste_rate
-                    best_r    = r
-                elif abs(waste_rate - min_waste) < 1e-7:
-                    if abs(r - target_r) < abs(best_r - target_r):
-                        best_r = r
-
-            results.append(best_r)
-
-        return results
+        return calculate_recommend_repeats(folders, batch_total)
 
     @staticmethod
     def calculate_waste(
@@ -297,11 +315,16 @@ class DatasetAnalyzer:
         Returns:
             (waste_slots, waste_rate, total_steps)
         """
+        if batch_total <= 0:
+            return 0, 0.0, 0
+
         total_slots = 0
         waste_slots = 0
         total_steps = 0
 
         for count in count_per_bucket.values():
+            if count <= 0:
+                continue
             bucket_total = count * repeat
             remainder    = bucket_total % batch_total
             steps        = (bucket_total + batch_total - 1) // batch_total
@@ -312,6 +335,29 @@ class DatasetAnalyzer:
 
         waste_rate = (waste_slots / total_slots * 100) if total_slots > 0 else 0.0
         return waste_slots, waste_rate, total_steps
+
+    @staticmethod
+    def calculate_pooled_waste(
+        folders:     List[Dict],
+        batch_total: int,
+    ) -> Tuple[int, float, int]:
+        """
+        실제 kohya-ss 학습기와 같이 모든 폴더의 버킷을 통합(pool)했을 때의
+        총 낭비 슬롯 수, 낭비율(%), 총 스텝 수를 계산한다.
+        """
+        if batch_total <= 0 or not folders:
+            return 0, 0.0, 0
+
+        pooled: Dict[str, int] = defaultdict(int)
+        for folder in folders:
+            rep = max(0, int(folder.get('repeat', 1)))
+            if rep == 0:
+                continue
+            for bucket_key, count in folder.get('buckets', {}).items():
+                if count > 0:
+                    pooled[bucket_key] += count * rep
+
+        return DatasetAnalyzer.calculate_waste(pooled, 1, batch_total)
 
     @staticmethod
     def calculate_theoretical_steps(
@@ -334,10 +380,8 @@ class DatasetSnapshot:
 
     FORMAT_VERSION: str = '1.0'
 
-    # 지원 이미지 확장자
-    _IMAGE_EXTS: frozenset[str] = frozenset({
-        '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff',
-    })
+    # 지원 이미지 확장자 (공용 상수와 통일)
+    _IMAGE_EXTS: frozenset[str] = IMAGE_EXTENSIONS
 
     # ------------------------------------------------------------------
     # 경로 헬퍼
@@ -397,24 +441,29 @@ class DatasetSnapshot:
         leaf_folders: List[dict] = []
 
         def scan_dir(p: Path) -> None:
-            if DatasetSnapshot._is_leaf(p):
-                images: List[str] = []
-                pairs   = 0
-                size    = 0
-                try:
-                    for f in p.iterdir():
-                        if not f.is_file():
-                            continue
+            images: List[str] = []
+            txt_stems: Set[str] = set()
+            size    = 0
+            subdirs: List[Path] = []
+            try:
+                for f in sorted(p.iterdir()):
+                    if f.is_dir():
+                        subdirs.append(f)
+                    elif f.is_file():
                         try:
                             size += f.stat().st_size
                         except OSError:
                             pass
                         if DatasetSnapshot._is_image(f):
-                            images.append(f.stem)
-                    pairs = sum(1 for stem in images if (p / f"{stem}.txt").exists())
-                except Exception:
-                    pass
+                            images.append(f.stem.casefold())
+                        elif f.suffix.lower() == TEXT_EXTENSION:
+                            txt_stems.add(f.stem.casefold())
+            except Exception:
+                pass
 
+            pairs = sum(1 for stem in images if stem in txt_stems)
+            is_leaf = not subdirs
+            if is_leaf or images or size > 0:
                 try:
                     rel = str(p.relative_to(root))
                 except ValueError:
@@ -429,13 +478,9 @@ class DatasetSnapshot:
                     'unpaired':    len(images) - pairs,
                     'size_bytes':  size,
                 })
-            else:
-                try:
-                    for child in sorted(p.iterdir()):
-                        if child.is_dir():
-                            scan_dir(child)
-                except Exception:
-                    pass
+
+            for child in subdirs:
+                scan_dir(child)
 
         scan_dir(root)
 
@@ -594,7 +639,9 @@ class DatasetSnapshot:
         unchanged_count: int        = 0
         for k in exact_common:
             b, c = base_map[k], comp_map[k]
-            if b['image_count'] != c['image_count'] or b['size_bytes'] != c['size_bytes']:
+            if (b['image_count'] != c['image_count']
+                    or b['pair_count'] != c['pair_count']
+                    or b['size_bytes'] != c['size_bytes']):
                 changed.append({
                     'path':         k,
                     'base':         b,
@@ -682,43 +729,82 @@ class BatchMover:
         return total
 
     @staticmethod
-    def _resolve_file_conflict(src_file: str, dest_file: str, tgt_dir: str, op: str) -> tuple[str, str]:
+    def _allocate_shared_stem(
+        base_stem: str,
+        ext: str,
+        has_txt: bool,
+        used_names: Set[str],
+    ) -> str:
+        """
+        충돌 시 _000001 스타일의 고유 stem 을 메모리 내 used_names 에서 계산해 예약한다.
+        이미지와 .txt 캡션 쌍이 모두 겹치지 않는 번호를 반환한다.
+        """
+        m = re.match(r'^(.+?)(_\d{6})$', base_stem)
+        stem_root = m.group(1) if m else base_stem
+
+        max_existing = 0
+        for name_fold in used_names:
+            fn, _fe = os.path.splitext(name_fold)
+            mm = re.match(r'^(.+?)(_\d{6})$', fn)
+            if mm and mm.group(1) == stem_root.casefold():
+                num = int(mm.group(2)[1:])
+                if num > max_existing:
+                    max_existing = num
+
+        num = max_existing + 1
+        while True:
+            cand = f"{stem_root}_{num:06d}"
+            img_name = f"{cand}{ext}".casefold()
+            txt_name = f"{cand}.txt".casefold()
+            if img_name not in used_names and (not has_txt or txt_name not in used_names):
+                used_names.add(img_name)
+                if has_txt:
+                    used_names.add(txt_name)
+                return cand
+            num += 1
+
+    @staticmethod
+    def _resolve_file_conflict(
+        src_file: str,
+        dest_file: str,
+        tgt_dir: str,
+        op: str,
+        used_names: Optional[Set[str]] = None,
+    ) -> tuple[str, str]:
         """
         이름이 겹치는 파일을 _000001 스타일 번호로 증가시켜 배치한다.
         같은 stem의 .txt 캡션 파일도 함께 처리한다.
-
-        Returns:
-            (new_dest_path, new_dest_txt_path)
         """
+        del dest_file
+        if used_names is None:
+            used_names = {e.name.casefold() for e in os.scandir(tgt_dir)}
+
         stem, ext = os.path.splitext(os.path.basename(src_file))
-        # 이미 번호가 붙어있으면 분리 (_123456 형태)
-        m = re.match(r'^(.+?)(_\d{6})$', stem)
-        base_stem = m.group(1) if m else stem
+        src_dir = os.path.dirname(src_file)
+        src_txt = os.path.join(src_dir, f"{stem}.txt")
+        if not os.path.isfile(src_txt):
+            # 대소문자 다른 .TXT 확인 (Windows 외/일관성)
+            src_txt = ''
+            for f in os.listdir(src_dir):
+                fn, fe = os.path.splitext(f)
+                if fn.casefold() == stem.casefold() and fe.lower() == '.txt':
+                    cand_txt = os.path.join(src_dir, f)
+                    if os.path.isfile(cand_txt):
+                        src_txt = cand_txt
+                        break
 
-        # 대상 폴더 내 기존 번호들 수집
-        existing: set[int] = set()
-        for f in os.listdir(tgt_dir):
-            fn, _fe = os.path.splitext(f)
-            mm = re.match(r'^(.+?)(_\d{6})$', fn)
-            if mm and mm.group(1) == base_stem:
-                existing.add(int(mm.group(2)[1:]))  # '_000123' -> 123
-
-        new_num  = (max(existing) + 1) if existing else 1
-        new_stem = f"{base_stem}_{new_num:06d}"
+        has_txt = bool(src_txt) and os.path.normcase(src_txt) != os.path.normcase(src_file)
+        new_stem = BatchMover._allocate_shared_stem(stem, ext, has_txt, used_names)
         new_dest = os.path.join(tgt_dir, f"{new_stem}{ext}")
+        new_dest_txt = os.path.join(tgt_dir, f"{new_stem}.txt") if has_txt else ''
 
         if op == 'copy':
             shutil.copy2(src_file, new_dest)
+            if has_txt:
+                shutil.copy2(src_txt, new_dest_txt)
         else:
             shutil.move(src_file, new_dest)
-
-        # txt 캡션 파일 동반 처리
-        src_txt      = os.path.join(os.path.dirname(src_file), f"{stem}.txt")
-        new_dest_txt = os.path.join(tgt_dir, f"{new_stem}.txt")
-        if os.path.isfile(src_txt):
-            if op == 'copy':
-                shutil.copy2(src_txt, new_dest_txt)
-            else:
+            if has_txt:
                 shutil.move(src_txt, new_dest_txt)
 
         return new_dest, new_dest_txt
@@ -734,17 +820,11 @@ class BatchMover:
     ) -> None:
         """
         폴더 하나에 대해 이동/복사 및 중복 처리(건너뛰기/숫자추가/합치기)를 수행한다.
-
-        Args:
-            src_path:  원본 폴더 경로
-            dest_path: 목적지 경로 (충돌이 없을 때 그대로 사용)
-            dest_name: 목적지 폴더명 (숫자추가 모드에서 베이스 이름으로 사용)
-            dest_root: 목적지 루트 폴더 (숫자추가 모드에서 후보 경로 생성에 사용)
-            op:        'move' | 'copy'
-            dup:       'skip' | 'number' | 'merge'
         """
+        if os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dest_path)):
+            return
+
         if not os.path.exists(dest_path):
-            # 중복 없음 — 그냥 이동/복사
             if op == 'copy':
                 shutil.copytree(src_path, dest_path)
             else:
@@ -753,13 +833,13 @@ class BatchMover:
 
         # ── 중복 처리 ─────────────────────────────────────────
         if dup == 'skip':
-            return  # 건너뛰기
+            return
 
         if dup == 'number':
-            # '폴더명|N' 형태로 증가시켜 빈 이름을 찾음
+            # Windows 파일시스템 호환을 위해 '_' 구분자 사용 ('|' 금지 문자 회피)
             n = 1
             while True:
-                candidate = os.path.join(dest_root, f"{dest_name}|{n}")
+                candidate = os.path.join(dest_root, f"{dest_name}_{n}")
                 if not os.path.exists(candidate):
                     if op == 'copy':
                         shutil.copytree(src_path, candidate)
@@ -769,26 +849,80 @@ class BatchMover:
                 n += 1
 
         if dup == 'merge':
-            # 파일 하나씩 병합
             for dirpath, _dirnames, filenames in os.walk(src_path):
                 rel     = os.path.relpath(dirpath, src_path)
                 tgt_dir = os.path.join(dest_path, rel) if rel != '.' else dest_path
                 os.makedirs(tgt_dir, exist_ok=True)
 
-                for fname in filenames:
-                    src_file  = os.path.join(dirpath, fname)
-                    dest_file = os.path.join(tgt_dir, fname)
+                used_names: Set[str] = {e.name.casefold() for e in os.scandir(tgt_dir)}
+                txt_by_stem: Dict[str, str] = {}
+                non_txt_files: List[str] = []
+                txt_files: List[str] = []
 
-                    if not os.path.exists(dest_file):
-                        if op == 'copy':
-                            shutil.copy2(src_file, dest_file)
-                        else:
-                            shutil.move(src_file, dest_file)
+                for fname in sorted(filenames):
+                    if fname.lower().endswith('.txt'):
+                        txt_files.append(fname)
+                        txt_by_stem.setdefault(os.path.splitext(fname)[0].casefold(), fname)
                     else:
-                        # 파일명 충돌 -> 번호 증가 (_000001 스타일, 태그 txt 동반)
-                        BatchMover._resolve_file_conflict(src_file, dest_file, tgt_dir, op)
+                        non_txt_files.append(fname)
 
-            # 이동 모드에서 원본 빈 폴더 정리
+                handled: Set[str] = set()
+
+                def _transfer(src_f: str, dst_f: str) -> None:
+                    if op == 'copy':
+                        shutil.copy2(src_f, dst_f)
+                    else:
+                        shutil.move(src_f, dst_f)
+
+                # 1) 이미지 등 비-txt 파일 먼저 처리 (짝 .txt 동반)
+                for fname in non_txt_files:
+                    if fname.casefold() in handled:
+                        continue
+                    stem, ext = os.path.splitext(fname)
+                    src_file = os.path.join(dirpath, fname)
+                    txt_name = txt_by_stem.get(stem.casefold())
+                    if txt_name and txt_name.casefold() in handled:
+                        txt_name = None
+
+                    img_clash = fname.casefold() in used_names
+                    txt_clash = txt_name is not None and txt_name.casefold() in used_names
+
+                    if not img_clash and not txt_clash:
+                        _transfer(src_file, os.path.join(tgt_dir, fname))
+                        used_names.add(fname.casefold())
+                        handled.add(fname.casefold())
+                        if txt_name:
+                            _transfer(os.path.join(dirpath, txt_name), os.path.join(tgt_dir, txt_name))
+                            used_names.add(txt_name.casefold())
+                            handled.add(txt_name.casefold())
+                    else:
+                        new_stem = BatchMover._allocate_shared_stem(
+                            stem, ext, bool(txt_name), used_names,
+                        )
+                        _transfer(src_file, os.path.join(tgt_dir, f"{new_stem}{ext}"))
+                        handled.add(fname.casefold())
+                        if txt_name:
+                            _transfer(
+                                os.path.join(dirpath, txt_name),
+                                os.path.join(tgt_dir, f"{new_stem}.txt"),
+                            )
+                            handled.add(txt_name.casefold())
+
+                # 2) 남은 고아 .txt 파일 처리
+                for fname in txt_files:
+                    if fname.casefold() in handled:
+                        continue
+                    stem, ext = os.path.splitext(fname)
+                    src_file = os.path.join(dirpath, fname)
+                    if fname.casefold() not in used_names:
+                        _transfer(src_file, os.path.join(tgt_dir, fname))
+                        used_names.add(fname.casefold())
+                    else:
+                        new_stem = BatchMover._allocate_shared_stem(stem, ext, False, used_names)
+                        _transfer(src_file, os.path.join(tgt_dir, f"{new_stem}{ext}"))
+                    handled.add(fname.casefold())
+
+            # 이동 모드에서 예외 없이 완료된 경우에만 원본 폴더 정리
             if op == 'move':
                 try:
                     shutil.rmtree(src_path)

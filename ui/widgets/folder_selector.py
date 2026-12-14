@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore    import Signal
+from PySide6.QtCore    import QUrl, Signal
+from PySide6.QtGui     import QDesktopServices
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QLineEdit, QPushButton, QFileDialog,
 )
@@ -32,9 +33,12 @@ class FolderSelector(QWidget):
         self,
         placeholder: str = '폴더 경로를 입력하거나 선택하세요',
         parent: QWidget | None = None,
+        show_open_btn: bool = False,
     ) -> None:
         super().__init__(parent)
         self._placeholder = placeholder
+        self._show_open_btn = show_open_btn
+        self.open_btn: QPushButton | None = None
         self._build_ui()
         self._connect_signals()
 
@@ -57,10 +61,28 @@ class FolderSelector(QWidget):
 
         layout.addWidget(self.path_edit)
         layout.addWidget(self.browse_btn)
+        if self._show_open_btn:
+            self.open_btn = QPushButton('열기')
+            self.open_btn.setMinimumHeight(BTN_MIN_HEIGHT)
+            self.open_btn.setFixedWidth(48)
+            self.open_btn.setToolTip('탐색기에서 현재 폴더 열기')
+            self.open_btn.setEnabled(False)
+            layout.addWidget(self.open_btn)
 
     def _connect_signals(self) -> None:
         self.browse_btn.clicked.connect(self._on_browse)
-        self.path_edit.textChanged.connect(self.path_changed)
+        self.path_edit.textChanged.connect(self._on_text_changed)
+        if self.open_btn is not None:
+            self.open_btn.clicked.connect(self._on_open)
+
+    def _on_text_changed(self, text: str) -> None:
+        if self.open_btn is not None:
+            self.open_btn.setEnabled(self.is_valid())
+        self.path_changed.emit(text)
+
+    def _on_open(self) -> None:
+        if self.is_valid():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.path()))
 
     # ------------------------------------------------------------------
     # 공개 API

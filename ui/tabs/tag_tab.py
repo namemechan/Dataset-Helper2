@@ -14,7 +14,7 @@ from PySide6.QtCore    import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout,
     QGroupBox, QLabel, QLineEdit, QCheckBox, QRadioButton,
-    QPushButton, QButtonGroup, QComboBox, QSpinBox,
+    QPushButton, QButtonGroup, QComboBox, QSpinBox, QProgressBar,
     QFileDialog, QMessageBox, QScrollArea, QSizePolicy, QFrame,
 )
 
@@ -33,7 +33,7 @@ from ui.constants import (
 # ---------------------------------------------------------------------------
 
 class _TagWorker(SafeWorker):
-    finished = Signal(int, int, list)
+    result_ready = Signal(int, int, list)
 
     def __init__(self, text_files, options, num_cores, folder_path) -> None:
         super().__init__()
@@ -46,7 +46,7 @@ class _TagWorker(SafeWorker):
         success, fail, logs = TagProcessor.process_folder(
             self._files, self._options, self._num_cores, self._folder_path,
         )
-        self.finished.emit(success, fail, logs)
+        self.result_ready.emit(success, fail, logs)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +230,7 @@ class TagTab(QWidget):
 
         row_csv_file = QHBoxLayout()
         self.csv_chk       = QCheckBox('사용')
+        self.csv_chk.setToolTip('선택한 태그 목록 CSV(특정 분류 번호)를 기준으로 일괄 추가/치환/삭제를 적용합니다.')
         csv_path_lbl       = QLabel('CSV 파일:')
         self.csv_path_edit = QLineEdit()
         self.csv_browse_btn = QPushButton('파일 선택')
@@ -304,10 +305,12 @@ class TagTab(QWidget):
         lay_text = QVBoxLayout(grp_text)
         row_escape = QHBoxLayout()
         self.escape_parentheses_chk = QCheckBox('괄호이스케이프 처리')
+        self.escape_parentheses_chk.setToolTip('프롬프트 가중치 문법과 겹치지 않도록 ( ) 를 \\( \\) 형태로 안전하게 이스케이프합니다.')
         row_escape.addWidget(self.escape_parentheses_chk)
         row_escape.addStretch()
         row_underscore = QHBoxLayout()
         self.underscore_space_chk = QCheckBox('_(언더바) 공백으로 치환')
+        self.underscore_space_chk.setToolTip('예외 문자에 포함되지 않은 태그의 언더바(_)를 공백으로 변환합니다.')
         underscore_except_lbl = QLabel('예외 문자 (|로 구분):')
         self.underscore_except_edit = QLineEdit()
         self.underscore_except_edit.setPlaceholderText('예: 😀|✨')
@@ -322,6 +325,7 @@ class TagTab(QWidget):
         grp_newline = QGroupBox('줄바꿈 처리')
         lay_newline = QHBoxLayout(grp_newline)
         self.newline_chk = QCheckBox('사용')
+        self.newline_chk.setToolTip('캡션 내부의 줄바꿈 문자를 정리하거나 첫 줄만 남깁니다.')
         self.newline_remove_rb = QRadioButton('단순 줄바꿈 삭제')
         self.newline_comma_rb = QRadioButton('줄바꿈 삭제 + ,(공백)추가')
         self.newline_first_rb = QRadioButton('첫줄 이외 삭제')
@@ -348,11 +352,16 @@ class TagTab(QWidget):
         self.execute_btn = QPushButton('태그 처리 실행')
         self.execute_btn.setProperty('accent', True)
         self.undo_btn    = QPushButton('실행 취소')
+        self.undo_btn.setToolTip('현재 폴더에서 마지막으로 실행한 태그 일괄 수정 내용을 원래 내용으로 되돌립니다.')
 
         btn_bar.addWidget(self.preview_btn)
         btn_bar.addWidget(self.execute_btn)
         btn_bar.addWidget(self.undo_btn)
-        # ── 로그 ──────────────────────────────────────────────
+        # ── 진행 표시 & 로그 ──────────────────────────────────
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
         self.log_widget = LogWidget(show_controls=False)
         btn_bar.addStretch()
         btn_bar.addWidget(self.log_widget.clear_btn)
@@ -370,6 +379,7 @@ class TagTab(QWidget):
         root.addWidget(sep_line)
 
         root.addLayout(btn_bar)
+        root.addWidget(self.progress_bar)
         root.addWidget(log_container, stretch=1)
 
     # ------------------------------------------------------------------
@@ -577,12 +587,19 @@ class TagTab(QWidget):
         self.preview_btn.setEnabled(not busy)
         self.execute_btn.setEnabled(not busy)
         self.undo_btn.setEnabled(not busy)
+        self.progress_bar.setRange(0, 0 if busy else 1)
+        if not busy:
+            self.progress_bar.setValue(0)
 
     def _check_folder(self) -> bool:
         if not self._folder:
             QMessageBox.warning(self, '경고', '먼저 작업 폴더를 선택하세요.')
             return False
         return True
+
+    def stop_workers(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(3000)
 
     # ------------------------------------------------------------------
     # 슬롯
@@ -657,9 +674,12 @@ class TagTab(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
+        if self._worker is not None and self._worker.isRunning():
+            return
+
         self._set_busy(True)
         self._worker = _TagWorker(text_files, options, self._num_cores, self._folder)
-        self._worker.finished.connect(self._on_done)
+        self._worker.result_ready.connect(self._on_done)
         self._worker.error.connect(self._on_worker_error)
         self._worker.start()
 
@@ -692,5 +712,7 @@ class TagTab(QWidget):
         self.log_widget.append_lines(logs)
         if success > 0:
             QMessageBox.information(self, '완료', f'실행 취소 완료\n복구: {success}개, 실패: {fail}개')
+        elif fail > 0:
+            QMessageBox.warning(self, '실행 취소 실패', f'복구에 실패한 항목이 {fail}개 있습니다.\n실행 취소 내역은 유지됩니다.')
         else:
             QMessageBox.information(self, '알림', '실행 취소할 내역이 없습니다.')

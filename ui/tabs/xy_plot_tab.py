@@ -53,6 +53,7 @@ from ui.widgets.image_viewer import ImageViewerDialog, pil_to_qimage
 from ui.constants import (
     PADDING_SMALL, SPACING_SMALL, current_colors,
     register_theme_listener, unregister_theme_listener,
+    get_splitter_sizes, restore_splitter_sizes,
 )
 
 GRID_CELL = 60
@@ -111,7 +112,7 @@ class _FolderRow(QWidget):
 # ---------------------------------------------------------------------------
 
 class _PreviewWorker(SafeWorker):
-    finished = Signal(object)   # BuildResult
+    result_ready = Signal(object)   # BuildResult
 
     def __init__(self, config: XYPlotConfig) -> None:
         super().__init__()
@@ -119,11 +120,11 @@ class _PreviewWorker(SafeWorker):
 
     def work(self) -> None:
         result = build_preview(self._config)
-        self.finished.emit(result)
+        self.result_ready.emit(result)
 
 
 class _SaveWorker(SafeWorker):
-    finished = Signal(bool, str)   # ok, message
+    result_ready = Signal(bool, str)   # ok, message
 
     def __init__(self, config: XYPlotConfig) -> None:
         super().__init__()
@@ -135,7 +136,7 @@ class _SaveWorker(SafeWorker):
             ok, msg = save_image(result.image, self._config)
         else:
             ok, msg = False, result.error_msg or '렌더링 실패'
-        self.finished.emit(ok, msg)
+        self.result_ready.emit(ok, msg)
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +163,14 @@ class _XYPreviewDialog(ImageViewerDialog):
             extra_toolbar_widgets=[self.save_preview_btn, self.save_final_btn],
         )
 
+    def done(self, result: int) -> None:
+        super().done(result)
+        self._result = None  # type: ignore[assignment]
+        self._pil_image = None
+
     def _save_preview(self) -> None:
+        if self._pil_image is None:
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, '미리보기 저장', '', 'JPEG (*.jpg);;모든 파일 (*.*)',
         )
@@ -172,6 +180,8 @@ class _XYPreviewDialog(ImageViewerDialog):
         QMessageBox.information(self, '결과', msg)
 
     def _save_final(self) -> None:
+        if self._config is None or self._result is None:
+            return
         if not self._config.save_path:
             path, _ = QFileDialog.getSaveFileName(
                 self, '완성본 저장', '',
@@ -196,6 +206,8 @@ class _XYPreviewDialog(ImageViewerDialog):
 class XYPlotTab(QWidget):
     """XY표 만들기 탭."""
 
+    path_state_changed = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._num_cores: int = 1
@@ -205,6 +217,8 @@ class XYPlotTab(QWidget):
         self._label_entries: list[list[Optional[QLineEdit]]] = []
         self._preview_worker: _PreviewWorker | None = None
         self._save_worker:    _SaveWorker | None = None
+        self._preview_cfg:    Optional[XYPlotConfig] = None
+        self._saved_splitter_sizes: list[int] | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -222,12 +236,38 @@ class XYPlotTab(QWidget):
         # 테마가 바뀔 때마다 _apply_theme_colors()가 자동 호출되도록 등록한다.
         register_theme_listener(self._apply_theme_colors)
 
+    @staticmethod
+    def _grid_styles() -> tuple[str, str, str]:
+        colors = current_colors()
+        corner_style = (
+            f"background-color: {colors['border']}; border: 1px solid {colors['separator']};"
+        )
+        label_cell_style = f"background-color: {colors['bg_panel']};"
+        image_cell_style = (
+            f"background-color: {colors['bg_dark']}; color: {colors['text_secondary']};"
+        )
+        return corner_style, label_cell_style, image_cell_style
+
     def _apply_theme_colors(self) -> None:
-        """테마가 바뀔 때마다 호출되어, 인라인 스타일이 적용된 격자 영역을 다시 칠한다."""
+        """테마가 바뀔 때마다 호출되어 사용자 라벨을 유지한 채 격자 셀 스타일만 갱신한다."""
         colors = current_colors()
         self.grid_scroll.setStyleSheet(f"background-color: {colors['bg_input']};")
         self.grid_inner.setStyleSheet(f"background-color: {colors['bg_input']};")
-        self._rebuild_grid()   # 셀 위젯들도 새 팔레트로 다시 생성
+        corner_style, label_cell_style, image_cell_style = self._grid_styles()
+        rows = self.grid_layout.rowCount()
+        cols = self.grid_layout.columnCount()
+        for r in range(rows):
+            for c in range(cols):
+                item = self.grid_layout.itemAtPosition(r, c)
+                w = item.widget() if item is not None else None
+                if w is None:
+                    continue
+                if r == 0 and c == 0:
+                    w.setStyleSheet(corner_style)
+                elif r == 0 or c == 0:
+                    w.setStyleSheet(label_cell_style)
+                else:
+                    w.setStyleSheet(image_cell_style)
 
     def closeEvent(self, event) -> None:
         unregister_theme_listener(self._apply_theme_colors)
@@ -243,6 +283,7 @@ class XYPlotTab(QWidget):
         root.setSpacing(0)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter = splitter
 
         # ── 좌측: 설정 패널 (스크롤) ──────────────────────────
         left_scroll = QScrollArea()
@@ -515,6 +556,7 @@ class XYPlotTab(QWidget):
         row1.addWidget(QLabel('크기:'))
         self.lbl_fs_edit = QLineEdit('18')
         self.lbl_fs_edit.setFixedWidth(50)
+        self.lbl_fs_edit.setToolTip('수동 글자 크기 모드에서 적용할 라벨 폰트 크기(pt)입니다.')
         row1.addWidget(self.lbl_fs_edit)
         row1.addStretch()
         lay.addLayout(row1)
@@ -559,6 +601,7 @@ class XYPlotTab(QWidget):
         lay.setSpacing(SPACING_SMALL)
 
         self.pad_en_chk = QCheckBox('패딩')
+        self.pad_en_chk.setToolTip('이미지 셀 사이에 지정한 픽셀만큼 여백을 둡니다.')
         self.pad_px_edit = QLineEdit('4')
         self.pad_px_edit.setFixedWidth(45)
         lay.addWidget(self.pad_en_chk)
@@ -568,6 +611,7 @@ class XYPlotTab(QWidget):
         lay.addSpacing(16)
         lay.addWidget(QLabel('스케일조절'))
         self.ds_en_chk = QCheckBox()
+        self.ds_en_chk.setToolTip('완성본 전체 해상도를 지정한 백분율(%)로 축소/조절합니다.')
         self.ds_pct_edit = QLineEdit('100')
         self.ds_pct_edit.setFixedWidth(45)
         lay.addWidget(self.ds_en_chk)
@@ -654,6 +698,7 @@ class XYPlotTab(QWidget):
         ctrl_row.addWidget(self.grid_cols_edit)
         self.rebuild_grid_btn = QPushButton('격자 생성')
         self.auto_grid_btn    = QPushButton('자동 격자 생성')
+        self.auto_grid_btn.setToolTip('입력한 폴더 수와 이미지 수에 맞춰 행/열 격자 크기를 자동으로 맞춥니다.')
         ctrl_row.addWidget(self.rebuild_grid_btn)
         ctrl_row.addWidget(self.auto_grid_btn)
         ctrl_row.addStretch()
@@ -681,7 +726,7 @@ class XYPlotTab(QWidget):
 
     def _connect_signals(self) -> None:
         self._mode_grp.idToggled.connect(lambda *_: self._on_mode_change())
-        self.add_folder_btn.clicked.connect(self._add_folder_row)
+        self.add_folder_btn.clicked.connect(lambda _checked=False: self._add_folder_row())
         self.remove_folder_btn.clicked.connect(self._remove_last_folder)
         self.parent_browse_btn.clicked.connect(self._on_browse_parent)
 
@@ -705,6 +750,7 @@ class XYPlotTab(QWidget):
 
         self.preview_btn.clicked.connect(self._on_preview)
         self.save_btn.clicked.connect(self._on_save)
+        self.parent_edit.textChanged.connect(lambda _t: self.path_state_changed.emit())
 
     # ------------------------------------------------------------------
     # 공개 API (main_window 에서 호출)
@@ -712,6 +758,11 @@ class XYPlotTab(QWidget):
 
     def set_num_cores(self, n: int) -> None:
         self._num_cores = n
+
+    def stop_workers(self) -> None:
+        for w in (self._preview_worker, self._save_worker):
+            if w is not None and w.isRunning():
+                w.wait(3000)
 
     def get_settings(self) -> dict:
         folders = [{'path': r.path(), 'label': r.label()} for r in self._folder_rows]
@@ -751,6 +802,7 @@ class XYPlotTab(QWidget):
             'xy_save_lossless':  self.save_lossless_chk.isChecked(),
             'xy_save_quality':   self._safe_int(self.save_quality_edit.text(), 95),
             'xy_save_path':      self.save_path_edit.text(),
+            'xy_splitter_sizes': get_splitter_sizes(self._splitter, self._saved_splitter_sizes),
         }
 
     def load_settings(self, s: dict) -> None:
@@ -831,7 +883,7 @@ class XYPlotTab(QWidget):
                 if c >= len(self._label_entries[r]):
                     break
                 entry = self._label_entries[r][c]
-                if entry is not None and val:
+                if entry is not None and isinstance(val, str):
                     entry.setText(val)
 
         self._on_mode_change()
@@ -841,6 +893,9 @@ class XYPlotTab(QWidget):
         self._toggle_pad()
         self._toggle_ds()
         self._toggle_save_opts()
+        self._saved_splitter_sizes = restore_splitter_sizes(
+            self._splitter, s.get('xy_splitter_sizes')
+        )
 
     # ------------------------------------------------------------------
     # 내부 헬퍼 — 문자열 변환
@@ -891,6 +946,7 @@ class XYPlotTab(QWidget):
         is_manual = self.manual_rb.isChecked()
         self.manual_frame.setVisible(is_manual)
         self.auto_frame.setVisible(not is_manual)
+        self.path_state_changed.emit()
 
     def _toggle_custom_resize(self) -> None:
         enabled = self.resize_custom_rb.isChecked()
@@ -930,8 +986,10 @@ class XYPlotTab(QWidget):
 
     def _add_folder_row(self, path: str = '', label: str = '') -> None:
         row = _FolderRow(len(self._folder_rows), path, label, self)
+        row.path_edit.textChanged.connect(lambda _t: self.path_state_changed.emit())
         self._folder_rows.append(row)
         self.folder_list_layout.addWidget(row)
+        self.path_state_changed.emit()
 
     def _remove_last_folder(self) -> None:
         if not self._folder_rows:
@@ -939,6 +997,7 @@ class XYPlotTab(QWidget):
         row = self._folder_rows.pop()
         self.folder_list_layout.removeWidget(row)
         row.deleteLater()
+        self.path_state_changed.emit()
 
     def _on_browse_parent(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, '상위 폴더 선택', self.parent_edit.text())
@@ -959,57 +1018,54 @@ class XYPlotTab(QWidget):
     # ------------------------------------------------------------------
 
     def _rebuild_grid(self) -> None:
-        # 기존 위젯 제거
-        while self.grid_layout.count():
-            item = self.grid_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
-        self._label_entries.clear()
+        self.grid_inner.setUpdatesEnabled(False)
+        try:
+            # 기존 위젯 제거
+            while self.grid_layout.count():
+                item = self.grid_layout.takeAt(0)
+                w = item.widget()
+                if w:
+                    w.deleteLater()
+            self._label_entries.clear()
 
-        n_rows = max(1, min(GRID_MAX, self._safe_int(self.grid_rows_edit.text(), 3)))
-        n_cols = max(1, min(GRID_MAX, self._safe_int(self.grid_cols_edit.text(), 3)))
+            n_rows = max(1, min(GRID_MAX, self._safe_int(self.grid_rows_edit.text(), 3)))
+            n_cols = max(1, min(GRID_MAX, self._safe_int(self.grid_cols_edit.text(), 3)))
 
-        colors = current_colors()
-        corner_style = (
-            f"background-color: {colors['border']}; border: 1px solid {colors['separator']};"
-        )
-        label_cell_style = f"background-color: {colors['bg_panel']};"
-        image_cell_style = (
-            f"background-color: {colors['bg_dark']}; color: {colors['text_secondary']};"
-        )
+            corner_style, label_cell_style, image_cell_style = self._grid_styles()
 
-        for r in range(n_rows + 1):
-            row_entries: list[Optional[QLineEdit]] = []
-            for c in range(n_cols + 1):
-                if r == 0 and c == 0:
-                    corner = QLabel('')
-                    corner.setFixedSize(64, 28)
-                    corner.setStyleSheet(corner_style)
-                    self.grid_layout.addWidget(corner, r, c)
-                    row_entries.append(None)
-                elif r == 0:
-                    e = QLineEdit(f'열{c}')
-                    e.setFixedSize(64, 28)
-                    e.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    e.setStyleSheet(label_cell_style)
-                    self.grid_layout.addWidget(e, r, c)
-                    row_entries.append(e)
-                elif c == 0:
-                    e = QLineEdit(f'행{r}')
-                    e.setFixedSize(64, 28)
-                    e.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    e.setStyleSheet(label_cell_style)
-                    self.grid_layout.addWidget(e, r, c)
-                    row_entries.append(e)
-                else:
-                    ph = QLabel('[이미지]')
-                    ph.setFixedSize(64, 28)
-                    ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    ph.setStyleSheet(image_cell_style)
-                    self.grid_layout.addWidget(ph, r, c)
-                    row_entries.append(None)
-            self._label_entries.append(row_entries)
+            for r in range(n_rows + 1):
+                row_entries: list[Optional[QLineEdit]] = []
+                for c in range(n_cols + 1):
+                    if r == 0 and c == 0:
+                        corner = QLabel('')
+                        corner.setFixedSize(64, 28)
+                        corner.setStyleSheet(corner_style)
+                        self.grid_layout.addWidget(corner, r, c)
+                        row_entries.append(None)
+                    elif r == 0:
+                        e = QLineEdit(f'열{c}')
+                        e.setFixedSize(64, 28)
+                        e.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                        e.setStyleSheet(label_cell_style)
+                        self.grid_layout.addWidget(e, r, c)
+                        row_entries.append(e)
+                    elif c == 0:
+                        e = QLineEdit(f'행{r}')
+                        e.setFixedSize(64, 28)
+                        e.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                        e.setStyleSheet(label_cell_style)
+                        self.grid_layout.addWidget(e, r, c)
+                        row_entries.append(e)
+                    else:
+                        ph = QLabel('[이미지]')
+                        ph.setFixedSize(64, 28)
+                        ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                        ph.setStyleSheet(image_cell_style)
+                        self.grid_layout.addWidget(ph, r, c)
+                        row_entries.append(None)
+                self._label_entries.append(row_entries)
+        finally:
+            self.grid_inner.setUpdatesEnabled(True)
 
     def _auto_grid(self) -> None:
         """
@@ -1185,26 +1241,37 @@ class XYPlotTab(QWidget):
     # ------------------------------------------------------------------
 
     def _on_preview(self) -> None:
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            return
         cfg = self._collect_config()
         if cfg is None:
             return
+        self._preview_cfg = cfg
         self.preview_btn.setEnabled(False)
         self._preview_worker = _PreviewWorker(cfg)
-        self._preview_worker.finished.connect(self._on_preview_done)
-        self._preview_worker.error.connect(self._on_worker_error)
+        self._preview_worker.result_ready.connect(self._on_preview_done)
+        self._preview_worker.error.connect(self._on_preview_error)
         self._preview_worker.start()
 
     @Slot(object)
     def _on_preview_done(self, result: BuildResult) -> None:
         self.preview_btn.setEnabled(True)
+        cfg = self._preview_cfg
+        self._preview_cfg = None
         if not result.success:
             QMessageBox.critical(self, '미리보기 실패', result.error_msg or '알 수 없는 오류')
             return
-        cfg = self._collect_config()
+        if cfg is None:
+            cfg = self._collect_config()
+            if cfg is None:
+                return
         dlg = _XYPreviewDialog(result, cfg, self)
         dlg.exec()
+        dlg.deleteLater()
 
     def _on_save(self) -> None:
+        if self._save_worker is not None and self._save_worker.isRunning():
+            return
         cfg = self._collect_config()
         if cfg is None:
             return
@@ -1225,8 +1292,8 @@ class XYPlotTab(QWidget):
 
         self.save_btn.setEnabled(False)
         self._save_worker = _SaveWorker(cfg)
-        self._save_worker.finished.connect(self._on_save_done)
-        self._save_worker.error.connect(self._on_worker_error)
+        self._save_worker.result_ready.connect(self._on_save_done)
+        self._save_worker.error.connect(self._on_save_error)
         self._save_worker.start()
 
     @Slot(bool, str)
@@ -1238,9 +1305,18 @@ class XYPlotTab(QWidget):
             QMessageBox.critical(self, '실패', msg)
 
     @Slot(str)
-    def _on_worker_error(self, traceback_text: str) -> None:
-        """워커 스레드에서 예상치 못한 예외가 발생했을 때의 안전망."""
+    def _on_preview_error(self, traceback_text: str) -> None:
+        """미리보기 워커 예외 안전망 (저장 워커 상태는 건드리지 않는다)."""
         self.preview_btn.setEnabled(True)
+        self._preview_cfg = None
+        QMessageBox.critical(
+            self, '예상치 못한 오류',
+            f'작업 중 오류가 발생했습니다.\n\n{traceback_text[-1500:]}',
+        )
+
+    @Slot(str)
+    def _on_save_error(self, traceback_text: str) -> None:
+        """저장 워커 예외 안전망 (미리보기 워커 상태는 건드리지 않는다)."""
         self.save_btn.setEnabled(True)
         QMessageBox.critical(
             self, '예상치 못한 오류',

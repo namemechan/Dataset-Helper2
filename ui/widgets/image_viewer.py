@@ -18,7 +18,7 @@ from typing import Optional
 from PIL import Image
 
 from PySide6.QtCore    import Qt, QPoint
-from PySide6.QtGui     import QPixmap, QImage, QKeyEvent
+from PySide6.QtGui     import QPixmap, QImage, QImageReader, QKeyEvent
 from PySide6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QScrollArea,
@@ -107,21 +107,36 @@ class ImageViewerDialog(QDialog):
         self.scroll.setStyleSheet(f"background-color: {colors['canvas_bg']};")
         self.canvas_lbl.setStyleSheet(f"background-color: {colors['canvas_bg']};")
 
-    def closeEvent(self, event) -> None:
+    def _release_resources(self) -> None:
         unregister_theme_listener(self._apply_theme_colors)
+        self._qimage = QImage()
+        if hasattr(self, 'canvas_lbl'):
+            self.canvas_lbl.setPixmap(QPixmap())
+
+    def done(self, result: int) -> None:
+        # Esc(reject) / accept 모두 done()을 거치므로 리스너와 이미지 버퍼를 확실히 해제한다.
+        self._release_resources()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._release_resources()
         super().closeEvent(event)
 
     @classmethod
     def from_path(cls, image_path: Path, parent: QWidget | None = None) -> 'ImageViewerDialog':
         """
         파일 경로로부터 바로 뷰어를 생성한다.
-        Qt가 직접 못 읽는 포맷이거나 EXIF 회전이 필요한 경우 PIL로 폴백한다.
+        Qt QImageReader(자동 EXIF 보정)로 먼저 시도하고, 실패 시 PIL로 폴백한다.
         """
-        qimage = QImage(str(image_path))
+        reader = QImageReader(str(image_path))
+        reader.setAutoTransform(True)
+        qimage = reader.read()
         if qimage.isNull():
-            pil_img = Image.open(image_path)
-            pil_img = apply_exif_orientation(pil_img)
-            qimage  = pil_to_qimage(pil_img)
+            with Image.open(image_path) as pil_img:
+                pil_img = apply_exif_orientation(pil_img)
+                qimage  = pil_to_qimage(pil_img)
+        if qimage.isNull():
+            raise ValueError(f'이미지를 읽을 수 없습니다: {image_path}')
         return cls(qimage, title=f'이미지 뷰어 — {Path(image_path).name}', parent=parent)
 
     # ------------------------------------------------------------------
@@ -179,6 +194,10 @@ class ImageViewerDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _render(self) -> None:
+        if self._qimage.isNull() or self._qimage.width() <= 0 or self._qimage.height() <= 0:
+            self.canvas_lbl.setPixmap(QPixmap())
+            self.zoom_lbl.setText('0%')
+            return
         new_w = max(1, int(self._qimage.width()  * self._zoom))
         new_h = max(1, int(self._qimage.height() * self._zoom))
         scaled = self._qimage.scaled(
@@ -191,6 +210,9 @@ class ImageViewerDialog(QDialog):
         self.zoom_lbl.setText(f'{int(self._zoom * 100)}%')
 
     def _fit_to_window(self) -> None:
+        if self._qimage.isNull() or self._qimage.width() <= 0 or self._qimage.height() <= 0:
+            self._render()
+            return
         vw = max(1, self.scroll.viewport().width())
         vh = max(1, self.scroll.viewport().height())
         iw, ih = self._qimage.width(), self._qimage.height()
@@ -198,6 +220,8 @@ class ImageViewerDialog(QDialog):
         self._render()
 
     def _reset_to_actual(self) -> None:
+        if self._qimage.isNull():
+            return
         self._zoom = 1.0
         self._render()
 
@@ -206,20 +230,28 @@ class ImageViewerDialog(QDialog):
         마우스 위치(anchor_widget_pos, 캔버스 좌표)를 중심으로 줌 배율을 factor만큼 곱한다.
         anchor가 없으면(버튼 클릭 등) 뷰포트 중앙을 기준으로 한다.
         """
+        if self._qimage.isNull() or self._qimage.width() <= 0 or self._qimage.height() <= 0:
+            return
         new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, self._zoom * factor))
         if new_zoom == self._zoom:
             return
 
         sb_h = self.scroll.horizontalScrollBar()
         sb_v = self.scroll.verticalScrollBar()
+        old_sb_h = sb_h.value()
+        old_sb_v = sb_v.value()
 
         if anchor_widget_pos is not None:
             anchor_x, anchor_y = anchor_widget_pos.x(), anchor_widget_pos.y()
+            vp_x = anchor_x - old_sb_h
+            vp_y = anchor_y - old_sb_v
         else:
             vw = self.scroll.viewport().width()
             vh = self.scroll.viewport().height()
-            anchor_x = sb_h.value() + vw / 2
-            anchor_y = sb_v.value() + vh / 2
+            vp_x = vw / 2
+            vp_y = vh / 2
+            anchor_x = old_sb_h + vp_x
+            anchor_y = old_sb_v + vp_y
 
         # 줌 전 이미지 좌표계에서의 앵커 위치 (배율 무관 고정점)
         img_x = anchor_x / self._zoom
@@ -228,9 +260,9 @@ class ImageViewerDialog(QDialog):
         self._zoom = new_zoom
         self._render()
 
-        # 줌 후에도 같은 이미지 좌표가 같은 화면 위치에 오도록 스크롤 보정
-        sb_h.setValue(int(img_x * self._zoom - anchor_x))
-        sb_v.setValue(int(img_y * self._zoom - anchor_y))
+        # 줌 후에도 같은 이미지 좌표가 같은 뷰포트 화면 위치(vp_x, vp_y)에 오도록 스크롤 보정
+        sb_h.setValue(int(round(img_x * self._zoom - vp_x)))
+        sb_v.setValue(int(round(img_y * self._zoom - vp_y)))
 
     # ------------------------------------------------------------------
     # 키보드
